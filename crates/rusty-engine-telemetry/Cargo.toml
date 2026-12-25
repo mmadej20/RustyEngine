@@ -1,0 +1,16 @@
+[package]
+name = "rusty-engine-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+rusty-engine-core = { path = "../rusty-engine-core" }
+chrono.workspace = true
+libloading.workspace = true
+sysinfo.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

@@ -1,0 +1,34 @@
+[package]
+name = "rusty-engine-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "RustyEngine"
+path = "src/main.rs"
+
+[dependencies]
+rusty-engine-core = { path = "../rusty-engine-core" }
+rusty-engine-peripherals = { path = "../rusty-engine-peripherals" }
+rusty-engine-telemetry = { path = "../rusty-engine-telemetry" }
+ab_glyph.workspace = true
+chrono.workspace = true
+eframe.workspace = true
+egui.workspace = true
+muda.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tiny-skia.workspace = true
+tray-icon.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

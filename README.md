@@ -1,85 +1,119 @@
-# SteelSeriesEngine.ResourceMonitor
+# RustyEngine
 
-A **.NET 10 (WPF)** Windows desktop application with System Tray support that monitors system telemetry and renders customizable layouts directly onto the OLED display of compatible SteelSeries devices (default: **Apex Pro `128×40`**) via the SteelSeries GG (GameSense) API.
+A lightweight, **100% native Rust** Windows desktop application (formerly `SteelSeriesEngine.ResourceMonitor`) with System Tray integration, an ultra-lightweight **Floating Pill Widget** for wireless peripheral battery & live mouse DPI, broad **USB HID / Bluetooth / Game Controller** battery telemetry, PC hardware monitoring, and customizable 1-bit OLED layouts for SteelSeries devices via the SteelSeries GG (GameSense) API.
 
-## Features
+## Highlights
 
-- **Interface Languages**: English, Ukrainian and Polish, switched in Settings without a restart (system language by default).
-- **Graphical Editor with 1:1 Live OLED Preview**: Every layout, metric, or style change immediately updates both the in-app pixel-perfect preview and the physical OLED display.
-- **Unlimited Rotating Screens**: Add, duplicate, reorder, enable/disable screens, configure per-screen or global rotation intervals, pause rotation, or pin the currently edited screen.
-- **6 Crisp 1-bit Bitmap OLED Layouts (`image-data-128x40`)**:
-  - `Two Lines (Classic)` — optional progress bars and dual metrics per line
-  - `Three Lines (Compact)`
-  - `2×2 Grid` — 4 metrics at a glance
-  - `Progress Bars` — up to 3 graphical bars with labels and values
-  - `Sparkline Graph` — real-time history chart (filled area, line, or bars)
-  - `Hero / Clock` — large high-contrast value or clock with date/secondary metric
-- **Rich Hardware Telemetry (`LibreHardwareMonitorLib 0.9.6`)**:
-  - **CPU**: load, temperature, clock speed, package power
-  - **GPU (NVIDIA / AMD / Intel)**: core load, core & HotSpot temperature, VRAM usage, power draw, fan RPM/% (automatically prioritizes discrete GPUs over integrated graphics, with manual GPU selector in Settings)
-  - **Memory (RAM)**: usage %, used GB, used/total GB
-  - **Network**: download/upload speed (`KB/s & MB/s` or `Kbps & Mbps`) with interface selection
-  - **Storage**: drive temperature, activity %, free space %
-  - **Motherboard / Cooling**: fan RPM, motherboard temperature
-  - **System**: clock, date, battery level
-  - **Custom Sensor**: pick any sensor exposed by LibreHardwareMonitor from the live Sensor Inspector
-- **Temperature Alerts**: Configurable CPU/GPU °C thresholds, automatic alert screen override on OLED, optional flashing color inversion, and a built-in alert test button.
-- **OLED Protection & Ergonomics**: Periodic Pixel Shift (±1 px), text fallback mode, support for additional SteelSeries OLED resolutions (`128×48`, `128×52`, `128×36`), System Tray minimization, Start with Windows, JSON export/import, and quick presets.
-- **Non-Elevated Startup**: Starts normally without forcing UAC; displays an in-app banner with a one-click *Restart as Administrator* action when elevated privileges are needed for full CPU temperature / fan sensor access.
+- **Ultra-Low Memory Footprint (~5–13 MB RAM idle in System Tray)**
+  - Pure native Rust daemon with no .NET Runtime, no Electron, and no WebView2.
+  - On-demand **`egui`** settings & layout editor launched as a short-lived child process (`--editor`): closing to tray exits the GUI process completely, returning 100% of OpenGL/GUI RAM to Windows immediately.
+- **Floating Pill Widget (`Win32 Layered Window` + `tiny-skia`)**
+  - Event-driven software-rendered rounded capsule (~0.5 MB RAM, ~0% CPU/GPU while idle).
+  - Uses `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` so it never appears in `Alt+Tab` and never steals focus from fullscreen or borderless games.
+  - Displays live **mouse battery + live DPI** (with brief accent highlight on DPI changes), **headset battery**, **wireless keyboards** (including split BLE/ZMK keyboards), and **game controllers** — dynamically scaling from 1 to N connected devices.
+  - Supports multi-monitor drag-and-snap to screen edges, position lock, click-through mode, opacity, UI scale, horizontal/vertical orientation, Dark / Light / Auto (Windows) themes, and custom short device aliases.
+- **Wireless Peripheral Battery & DPI Engine (`rusty-engine-peripherals`)**
+  - **Priority Devices**:
+    - **SteelSeries Arctis Nova 5 / 5X** (`1038:2232` / `2253`, plus full Arctis / Nova / Aerox / Apex family) — safe read-only coexistence with SteelSeries GG.
+    - **Incott G23 V2 Pro** (2.4 GHz 1K/2K/8K dongle `093A:522C` and USB cable `093A:622C`) — persistent HID input listener for live battery, charging status, **live PAW3950/PAW3395 DPI**, and polling rate directly over Windows HID (no vendor software or external DLL required), with optional Li-ion discharge calibration and a **persistent RAM + disk sleep cache** (never flashes `0%` or `??%` when the mouse enters sleep mode).
+  - **Universal Native Windows Protocols (Tier 0)**:
+    - **Bluetooth Classic / PnP** (strictly filtered to currently connected devices) and **Bluetooth LE GATT Battery Service (`0x180F` / `0x2A19`)** for wireless headphones, TWS earbuds, Bluetooth mice, Bluetooth/BLE keyboards (Keychron, NuPhy, Logitech MX, Apple Magic Keyboard, ZMK split keyboards), and controllers.
+    - **Game Controllers**: Xbox Wireless (XInput + Bluetooth), Sony DualSense / DualSense Edge / DualShock 4, Nintendo Switch Pro / Joy-Con.
+    - **Standard USB HID Battery Strength** fallback.
+  - **Community 2.4 GHz Protocols**: Logitech HID++ 2.0 (with live DPI `0x2201`), Razer HID (with live DPI), Corsair Bragi/SLIPSTREAM, HyperX, ASUS ROG, CompX (Pulsar, Lamzu, WLMouse, Scyrox, Glorious, Endgame Gear, MCHOSE/AULA keyboards), Rongyuan (Attack Shark, AJAZZ, Akko), Xenta (passive broadcast), and SONiX keyboards.
+  - See [docs/SUPPORTED_DEVICES.md](docs/SUPPORTED_DEVICES.md) for the full compatibility catalog.
+- **PC Hardware Telemetry (`rusty-engine-telemetry`)**
+  - **NVIDIA GPUs (including RTX 50-series / Blackwell such as RTX 5060 Ti 16GB)** via dynamic `nvml.dll` loading (no admin privileges required, automatic Blackwell `255°C` HotSpot lock filter, automatic discrete GPU priority over integrated Radeon/Intel GPUs).
+  - **AMD Ryzen CPUs (including Ryzen 5 9600X Zen 5 / Family `1Ah`)** via the official signed **PawnIO** driver + bundled official `AMDFamily17.bin` module (zero WinRing0, zero Windows Defender false positives), plus bounds-checked **HWiNFO64 Shared Memory** support for Intel CPUs, motherboards, and SuperIO fans.
+  - Native Windows user-mode NVMe/SATA drive temperatures, CPU utilization, RAM usage, network throughput (with virtual interface filtering), and laptop battery telemetry.
+- **SteelSeries OLED Engine (`RUSTY_ENGINE`)**
+  - 6 crisp 1-bit bitmap layouts (`Two Lines`, `Three Lines`, `2×2 Grid`, `Progress Bars`, `Sparkline`, `Hero / Clock`), 1:1 live preview, OLED Pixel Shift anti-burn-in, temperature alerts, and dedicated peripheral battery / mouse DPI metrics & 7×7 pixel icons.
+- **Native Autostart (Standard or Elevated Administrator)**
+  - Supports both standard per-user autostart (`HKCU\...\Run`) and **native Elevated Autostart via Windows Task Scheduler** (`ONLOGON`, `HighestAvailable`, `InteractiveToken`, no 72-hour timeout, works on battery).
+- **Multi-Language Interface**: English (default), Polish (`Polski`), and Ukrainian (`Українська`), switchable live without restarting.
+- **Seamless Migration from v1.x**: Automatically migrates `%AppData%\SteelSeriesEngine.ResourceMonitor\config.json` to `%AppData%\RustyEngine\config.json` (schema v3) and cleans up legacy startup registry entries.
 
-## Requirements
+## Autostart & Administrator Elevation
 
-- Windows 10 / 11 (x64); the PawnIO driver needs Windows 10 version 1809 or later
-- [SteelSeries GG](https://steelseries.com/gg) running with an OLED-equipped device (e.g., Apex Pro, Apex 7, Apex 5, Arctis Nova Pro), with *Resource Monitor* switched on in the Engine apps list (the entry appears after the first start)
+RustyEngine offers two startup modes (configurable both in the Windows installer and inside **Settings**):
 
-| Component | Needed for | `-standalone.zip` | Lightweight `.zip` |
-|---|---|---|---|
-| [.NET 10.0 Desktop Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) (x64) | starting the app | included | install separately |
-| [PawnIO](https://pawnio.eu/) driver 2.2.0 (optional) | CPU temperature, CPU power, motherboard temperature and fan speeds | setup included, start it with *Install PawnIO* in the app | install separately |
-| Administrator rights (optional) | reading the PawnIO sensors | *Restart as Administrator* in the app | *Restart as Administrator* in the app |
+| Mode | Mechanism | UAC Prompt on Login | Interactive Tray & Floating Pill | Full PawnIO CPU Sensors |
+| :--- | :--- | :--- | :--- | :--- |
+| **Standard User** | `HKCU\...\Run` | None | Yes | Requires optional elevation or HWiNFO64 SHM |
+| **As Administrator (Recommended for CPU sensors)** | Windows Task Scheduler (`RustyEngine` task: `ONLOGON` + `HighestAvailable` + `InteractiveToken` + `ExecutionTimeLimit=PT0S`) | **None** | **Yes** | **Yes (out of the box)** |
 
-Without PawnIO and administrator rights the app still shows CPU load, GPU, RAM and network data; unavailable values are displayed as `--`.
+> **Why Windows Task Scheduler instead of a Windows Service?**
+> Windows Services run in isolated **Session 0**, which cannot display a System Tray icon, render a Floating Pill overlay, or cleanly interact with user-session Desktop/GameSense handles. A `HighestAvailable` interactive logon task gives RustyEngine full administrator privileges for PawnIO CPU sensors immediately at login without any UAC prompt, while keeping full native desktop integration.
+
+### Command-Line Flags
+
+```powershell
+# Start minimized directly to the System Tray (used by autostart)
+RustyEngine.exe --minimized
+
+# Register the elevated Windows Task Scheduler logon task (prompts UAC once if not elevated)
+RustyEngine.exe --install-elevated-task
+
+# Remove the elevated Windows Task Scheduler logon task
+RustyEngine.exe --remove-elevated-task
+```
 
 ## Download & Installation
 
-Download the latest release from the [Releases](https://github.com/TonoSmono/SteelSeriesEngine.ResourceMonitor/releases) page:
+Download the latest release from the [Releases](https://github.com/mmadej20/RustyEngine/releases) page:
 
-- **`*-win-x64-standalone.zip`** — everything included: self-contained executable (no .NET runtime installation required) and the official PawnIO setup, started with the *Install PawnIO* button in the app
-- **`*-win-x64.zip`** — lightweight executable without either (requires .NET 10 Desktop Runtime; install PawnIO separately for CPU temperature)
-- **`SHA256SUMS.txt`** — SHA-256 checksums of both archives
+- **`RustyEngine-<version>-win-x64-setup.exe`** — Native Windows installer (Inno Setup 6, English / Polish / Ukrainian UI, per-user or per-machine install, Standard or Administrator Task Scheduler autostart, and optional official `PawnIO_setup.exe` installation).
+- **`RustyEngine-<version>-win-x64-portable.zip`** — Standalone portable archive (no installation required).
+- **`SHA256SUMS.txt`** — SHA-256 checksums for release verification.
 
-Configuration is saved automatically to `%AppData%\SteelSeriesEngine.ResourceMonitor\config.json`.
+## Diagnostic CLI (`rusty-engine-probe`)
 
-## Project Structure
-
-- `src/SteelSeriesEngine.ResourceMonitor.Core` — hardware monitoring (`LibreHardwareMonitorLib 0.9.6`), 1-bit pixel OLED rendering engine, GameSense HTTP client, screen rotation scheduler, and JSON config persistence.
-- `src/SteelSeriesEngine.ResourceMonitor.App` — WPF desktop GUI (`.NET 10`), dark SteelSeries-inspired theme, vector icon, live preview, and System Tray integration.
-- `tests/SteelSeriesEngine.ResourceMonitor.Tests` — unit, end-to-end system, and live hardware integration tests (`xUnit`).
-
-## Building & Testing from Source
+`rusty-engine-probe.exe` is included in both the installer and portable package for quick hardware troubleshooting and community device requests:
 
 ```powershell
-# Build and run unit + system E2E tests (without pushing to a live keyboard)
-dotnet test SteelSeriesEngine.ResourceMonitor.sln --filter "Category!=RealHardware"
+# List all detected wireless peripherals (USB HID / Bluetooth / Game Controllers)
+rusty-engine-probe.exe --list
 
-# Run live hardware tests (reads PC sensors & sends sample layouts to connected Apex Pro)
-dotnet test SteelSeriesEngine.ResourceMonitor.sln --filter "Category=RealHardware" --logger "console;verbosity=detailed"
+# Continuously watch live battery & mouse DPI (including sleep-cache state)
+rusty-engine-probe.exe --watch
 
-# Build both release packages into publish/dist (downloads the official PawnIO setup and checks its SHA-256)
-powershell -ExecutionPolicy Bypass -File scripts/package.ps1
+# Print an anonymized HID & peripheral diagnostic report (attach to GitHub device requests)
+rusty-engine-probe.exe --dump
 
-# Launch the GUI application
-dotnet run --project src/SteelSeriesEngine.ResourceMonitor.App/SteelSeriesEngine.ResourceMonitor.App.csproj
+# Check live PC telemetry (Ryzen/Intel PawnIO, NVIDIA NVML, RAM, NVMe)
+rusty-engine-probe.exe --sensors
+
+# Machine-readable JSON output (combine with --list or --sensors)
+rusty-engine-probe.exe --list --json
 ```
 
-## Security & Antivirus Note (Windows Defender)
+## Documentation
 
-The legacy `v0.0.1` build used `LibreHardwareMonitorLib 0.9.4`, which bundled the old `WinRing0` kernel driver (`CVE-2020-14979`) commonly flagged by Windows Defender as `VulnerableDriver:WinNT/Winring0` or `Trojan:Win32/Vigorf.A`. Starting with **`v1.0.0`**, this project uses **`LibreHardwareMonitorLib 0.9.6`** (removing the vulnerable `WinRing0` driver in favor of PawnIO support). All source code is open, and release packages are built with `scripts/package.ps1` and published with SHA-256 checksums.
+- [Supported Devices & Protocols](docs/SUPPORTED_DEVICES.md) — Tier 0 / Tier 1 / Tier 2 wireless peripheral matrix and how to request support for new hardware.
+- [Architecture & Design](docs/ARCHITECTURE.md) — Cargo workspace crates, RAM optimization strategy, anti-sleep cache, telemetry pipeline, and elevation model.
+- [Third-Party Notices](THIRD_PARTY_NOTICES.md) — License details and clean-room protocol references.
 
-## Disclaimer
+## Building from Source
 
-This is an independent, unofficial open-source project and is **not** affiliated with, endorsed by, sponsored by, or officially connected to **SteelSeries ApS** in any way. **SteelSeries**, **SteelSeries GG**, **GameSense**, **Apex**, **Arctis**, and **Rival** are registered trademarks or trademarks of **SteelSeries ApS** (and/or its parent company GN Group). All other product names, logos, and brands (including NVIDIA, AMD, Intel, and Microsoft Windows) are the property of their respective owners and are used strictly for compatibility and identification purposes via the publicly documented SteelSeries GameSense SDK.
+Requires Rust 1.85+ (edition 2024) on Windows x64 (MSVC toolchain) and optionally Inno Setup 6 (`ISCC.exe`) for building the installer:
+
+```powershell
+# Verify formatting, lints, and unit tests
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
+
+# Run the desktop application
+cargo run --bin RustyEngine
+
+# Build release binaries, Windows Installer, Portable ZIP, and SHA256SUMS.txt
+powershell -ExecutionPolicy Bypass -File scripts/package.ps1
+```
+
+## Legacy .NET 10 / WPF Version
+
+The final C#/.NET 10 version (`SteelSeriesEngine.ResourceMonitor`) is archived on the `legacy-dotnet` branch and tagged as `v1.1.0-dotnet`.
 
 ## License
 
-MIT License — see [LICENSE.txt](LICENSE.txt) for details.
+MIT License — see [LICENSE.txt](LICENSE.txt) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
