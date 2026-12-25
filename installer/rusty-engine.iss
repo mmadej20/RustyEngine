@@ -7,11 +7,11 @@
 #endif
 
 #ifndef StageDir
-  #define StageDir "..\publish\stage"
+  #define StageDir AddBackslash(SourcePath) + "..\publish\stage"
 #endif
 
 #ifndef OutDir
-  #define OutDir "..\publish\dist"
+  #define OutDir AddBackslash(SourcePath) + "..\publish\dist"
 #endif
 
 [Setup]
@@ -81,7 +81,9 @@ Name: "autostart"; Description: "{cm:TaskAutostartGroup}"; GroupDescription: "{c
 Name: "autostart\standard"; Description: "{cm:TaskAutostart}"; GroupDescription: "{cm:GroupAutostart}"; Flags: exclusive
 Name: "autostart\admin"; Description: "{cm:TaskAutostartAdmin}"; GroupDescription: "{cm:GroupAutostart}"; Flags: exclusive unchecked; Check: IsAdminInstallMode
 Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+#if FileExists(StageDir + "\PawnIO_setup.exe")
 Name: "pawnio"; Description: "{cm:TaskPawnIo}"; GroupDescription: "Optional Hardware Driver"; Check: NeedsPawnIo
+#endif
 
 [Files]
 Source: "{#StageDir}\RustyEngine.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -115,7 +117,9 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\RustyEngine.exe"; Parameters: "--install-elevated-task"; Flags: runhidden waituntilterminated; Tasks: autostart\admin
+#if FileExists(StageDir + "\PawnIO_setup.exe")
 Filename: "{app}\PawnIO_setup.exe"; Description: "{cm:TaskPawnIo}"; StatusMsg: "Installing PawnIO driver..."; Flags: shellexec waituntilterminated; Tasks: pawnio
+#endif
 Filename: "{app}\RustyEngine.exe"; Description: "{cm:LaunchAfterInstall}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]

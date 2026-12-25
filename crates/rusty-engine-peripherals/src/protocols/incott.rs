@@ -354,7 +354,7 @@ pub fn poll_incott_devices(
                 continue;
             };
 
-            // 1. Read device info (0x09 0x8F) once per connected HID path (never spam 8K dongles).
+            // 1. Read device info (0x09 0x8F) once per connected HID path (cache only after a valid reply).
             let dev_info = if let Some(cached) = session.device_info.get(&dev.path).copied() {
                 cached
             } else {
@@ -378,9 +378,9 @@ pub fn poll_incott_devices(
                         && let Some(parsed) = parse_device_info_reply(&reply)
                     {
                         parsed_info = parsed;
+                        session.device_info.insert(dev.path.clone(), parsed_info);
                     }
                 }
-                session.device_info.insert(dev.path.clone(), parsed_info);
                 parsed_info
             };
 

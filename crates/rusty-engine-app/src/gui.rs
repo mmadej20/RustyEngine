@@ -111,6 +111,7 @@ impl RustyEditorApp {
                 }
                 if snap.focus_requested {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 // Sync externally mutated pill flags (from tray / pill drag)

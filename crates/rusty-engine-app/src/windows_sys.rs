@@ -75,25 +75,34 @@ pub fn build_elevated_task_xml(exe_path: &str) -> String {
 }
 
 /// Returns true if `exe` resides under a protected Windows Program Files directory.
-/// Prevents creating a `HighestAvailable` logon task pointing to a user-writable folder (LPE guard).
+/// On Windows, resolves protected roots from admin-only HKLM registry (`ProgramFilesDir`) rather than
+/// user-mutable environment variables, and strips `\\?\` extended-length prefixes to prevent LPE bypasses.
 pub fn is_exe_in_protected_install_dir(exe: &Path) -> bool {
-    let lower = exe.to_string_lossy().to_ascii_lowercase();
-    let mut protected_roots = vec![
+    let raw = exe.to_string_lossy();
+    let normalized = raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw)
+        .to_ascii_lowercase();
+    let roots = protected_program_files_roots();
+    roots.iter().any(|root| normalized.starts_with(root))
+}
+
+#[cfg(windows)]
+fn protected_program_files_roots() -> Vec<String> {
+    let mut roots = win_impl::read_hklm_program_files_dirs();
+    if roots.is_empty() {
+        roots.push(r"c:\program files\".to_string());
+        roots.push(r"c:\program files (x86)\".to_string());
+    }
+    roots
+}
+
+#[cfg(not(windows))]
+fn protected_program_files_roots() -> Vec<String> {
+    vec![
         r"c:\program files\".to_string(),
         r"c:\program files (x86)\".to_string(),
-    ];
-    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
-        if let Ok(val) = std::env::var(var)
-            && !val.trim().is_empty()
-        {
-            let mut root = val.trim().to_ascii_lowercase();
-            if !root.ends_with('\\') {
-                root.push('\\');
-            }
-            protected_roots.push(root);
-        }
-    }
-    protected_roots.iter().any(|root| lower.starts_with(root))
+    ]
 }
 
 /// Computes lowercase hex SHA-256 of a file.
@@ -204,10 +213,11 @@ mod win_impl {
     }
 
     impl SharedSecurityAttrs {
-        /// Grants Administrators + SYSTEM full control and Authenticated Users synchronize/signal rights
-        /// at Medium integrity so non-elevated Start Menu shortcuts can signal an elevated tray instance.
-        fn new_user_accessible() -> Option<Self> {
-            let sddl = to_wide("D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;0x001F0003;;;AU)S:(ML;;NW;;;ME)");
+        /// Grants Administrators + SYSTEM full control and Authenticated Users ONLY `SYNCHRONIZE | EVENT_MODIFY_STATE`
+        /// (`0x00100002` — no `WRITE_DAC`, no `WRITE_OWNER`, no `DELETE`) at Medium integrity so non-elevated
+        /// Start Menu shortcuts can safely signal `Local\RustyEngine.Show` on an elevated tray instance.
+        fn new_show_event_only() -> Option<Self> {
+            let sddl = to_wide("D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;0x00100002;;;AU)S:(ML;;NW;;;ME)");
             let mut sd = PSECURITY_DESCRIPTOR::default();
             unsafe {
                 ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -253,14 +263,15 @@ mod win_impl {
             let m_name = to_wide(MUTEX_NAME);
             let s_name = to_wide(SHOW_EVENT_NAME);
             let e_name = to_wide(EXIT_EVENT_NAME);
-            let sec = SharedSecurityAttrs::new_user_accessible();
-            let sa_ptr = sec.as_ref().map(SharedSecurityAttrs::as_ptr);
+            let show_sec = SharedSecurityAttrs::new_show_event_only();
+            let show_sa_ptr = show_sec.as_ref().map(SharedSecurityAttrs::as_ptr);
 
             unsafe {
-                let mutex = match CreateMutexW(sa_ptr, true, PCWSTR(m_name.as_ptr())) {
+                // Keep mutex & exit_event on default process DACL so non-elevated callers cannot kill an elevated daemon.
+                let mutex = match CreateMutexW(None, true, PCWSTR(m_name.as_ptr())) {
                     Ok(h) => OwnedHandle(h),
                     Err(_) if GetLastError() == ERROR_ACCESS_DENIED => {
-                        // Existing elevated instance with stricter DACL: signal show_event if accessible.
+                        // Existing elevated instance: signal show_event (accessible via minimal SDDL).
                         if show_existing
                             && let Ok(ev) =
                                 OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(s_name.as_ptr()))
@@ -275,10 +286,14 @@ mod win_impl {
                 };
 
                 let already_exists = GetLastError() == ERROR_ALREADY_EXISTS;
-                let show_event =
-                    OwnedHandle(CreateEventW(sa_ptr, false, false, PCWSTR(s_name.as_ptr())).ok()?);
+                // Fall back to default SD if caller is Low-IL and cannot assign a Medium mandatory label.
+                let show_event = OwnedHandle(
+                    CreateEventW(show_sa_ptr, false, false, PCWSTR(s_name.as_ptr()))
+                        .or_else(|_| CreateEventW(None, false, false, PCWSTR(s_name.as_ptr())))
+                        .ok()?,
+                );
                 let exit_event =
-                    OwnedHandle(CreateEventW(sa_ptr, false, false, PCWSTR(e_name.as_ptr())).ok()?);
+                    OwnedHandle(CreateEventW(None, false, false, PCWSTR(e_name.as_ptr())).ok()?);
 
                 if already_exists {
                     if is_elevated {
@@ -485,10 +500,90 @@ mod win_impl {
     const SCHEDULED_TASK_NAME: &str = "RustyEngine";
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    /// Reads admin-only `ProgramFilesDir` and `ProgramFilesDir (x86)` from HKLM (cannot be spoofed via env vars).
+    pub(super) fn read_hklm_program_files_dirs() -> Vec<String> {
+        use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+        let mut out = Vec::new();
+        let subkey = to_wide("SOFTWARE\\Microsoft\\Windows\\CurrentVersion");
+        let mut hkey = HKEY::default();
+        unsafe {
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return out;
+            }
+            for val_name in ["ProgramFilesDir", "ProgramFilesDir (x86)"] {
+                let w_name = to_wide(val_name);
+                let mut kind = windows::Win32::System::Registry::REG_VALUE_TYPE::default();
+                let mut buf = [0u16; 260];
+                let mut byte_len = (buf.len() * 2) as u32;
+                if RegQueryValueExW(
+                    hkey,
+                    PCWSTR(w_name.as_ptr()),
+                    None,
+                    Some(&mut kind),
+                    Some(buf.as_mut_ptr().cast()),
+                    Some(&mut byte_len),
+                )
+                .is_ok()
+                    && kind == REG_SZ
+                    && byte_len >= 2
+                {
+                    let wide_len = (byte_len as usize / 2).min(buf.len());
+                    let end = buf[..wide_len]
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(wide_len);
+                    let mut root = String::from_utf16_lossy(&buf[..end])
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !root.is_empty() {
+                        if !root.ends_with('\\') {
+                            root.push('\\');
+                        }
+                        out.push(root);
+                    }
+                }
+            }
+            let _ = RegCloseKey(hkey);
+        }
+        out
+    }
+
+    fn system32_schtasks_path() -> PathBuf {
+        use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut buf = [0u16; 260];
+        let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+        if len > 0 && len < buf.len() {
+            PathBuf::from(String::from_utf16_lossy(&buf[..len])).join("schtasks.exe")
+        } else {
+            PathBuf::from(r"C:\Windows\System32\schtasks.exe")
+        }
+    }
+
+    fn admin_temp_dir() -> Result<PathBuf, String> {
+        use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+        let mut buf = [0u16; 260];
+        let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+        if len > 0 && len < buf.len() {
+            let win_temp = PathBuf::from(String::from_utf16_lossy(&buf[..len])).join("Temp");
+            if win_temp.is_dir() {
+                return Ok(win_temp);
+            }
+        }
+        Err("Unable to resolve admin-only %SystemRoot%\\Temp directory.".to_string())
+    }
+
     /// Returns true if the elevated `RustyEngine` Windows Scheduled Task exists.
     pub fn is_elevated_startup_enabled() -> bool {
         use std::os::windows::process::CommandExt;
-        Command::new("schtasks.exe")
+        Command::new(system32_schtasks_path())
             .args(["/Query", "/TN", SCHEDULED_TASK_NAME])
             .creation_flags(CREATE_NO_WINDOW)
             .output()
@@ -497,23 +592,46 @@ mod win_impl {
     }
 
     /// Enables or disables elevated logon autostart via Windows Task Scheduler (`HighestAvailable`).
-    /// Uses an explicit random-UUID Task XML file + `ShellExecuteExW` (`SEE_MASK_NOCLOSEPROCESS`)
-    /// so we wait for real exit status, never suffer predictable-path TOCTOU, never wipe existing
-    /// HKCU Run autostart if UAC is declined, and guard against LPE from user-writable folders.
+    /// When non-elevated, elevates our own protected `RustyEngine.exe` (`--install-elevated-task` /
+    /// `--remove-elevated-task`) so NO Task XML is ever written to user-writable `%TEMP%` before UAC.
     pub fn set_elevated_startup_enabled(enabled: bool) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
 
-        if enabled {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            if !is_exe_in_protected_install_dir(&exe) {
-                return Err(
-                    "Elevated autostart requires RustyEngine to be installed in Program Files (prevents privilege escalation from user-writable folders)."
-                        .to_string(),
-                );
-            }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        if enabled && !is_exe_in_protected_install_dir(&exe) {
+            return Err(
+                "Elevated autostart requires RustyEngine to be installed in Program Files (prevents privilege escalation from user-writable folders)."
+                    .to_string(),
+            );
+        }
 
+        // Non-elevated caller: delegate directly to our protected binary via UAC (no pre-UAC temp XML!).
+        if !is_running_as_administrator() {
+            let flag = if enabled {
+                "--install-elevated-task"
+            } else {
+                "--remove-elevated-task"
+            };
+            let exe_str = exe.to_string_lossy().to_string();
+            let exit_code = run_elevated_and_wait(&exe_str, flag, SW_HIDE);
+            if exit_code == Some(0) {
+                if enabled {
+                    set_startup_enabled(false);
+                }
+                return Ok(());
+            }
+            return Err(if enabled {
+                "Failed to create elevated startup task (UAC declined or insufficient rights)."
+                    .to_string()
+            } else {
+                "Failed to remove elevated startup task.".to_string()
+            });
+        }
+
+        let schtasks = system32_schtasks_path();
+        if enabled {
             let task_xml = build_elevated_task_xml(&exe.to_string_lossy());
-            let xml_path = std::env::temp_dir().join(format!(
+            let xml_path = admin_temp_dir()?.join(format!(
                 "rusty-engine-task-{}.xml",
                 uuid::Uuid::new_v4().simple()
             ));
@@ -532,29 +650,20 @@ mod win_impl {
                 f.sync_all().map_err(|e| e.to_string())?;
             }
 
-            let exit_code = if is_running_as_administrator() {
-                Command::new("schtasks.exe")
-                    .args([
-                        "/Create",
-                        "/TN",
-                        SCHEDULED_TASK_NAME,
-                        "/XML",
-                        &xml_path.to_string_lossy(),
-                        "/F",
-                    ])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .ok()
-                    .and_then(|o| o.status.code())
-                    .map(|c| c as u32)
-            } else {
-                let args = format!(
-                    "/Create /TN \"{}\" /XML \"{}\" /F",
+            let exit_code = Command::new(&schtasks)
+                .args([
+                    "/Create",
+                    "/TN",
                     SCHEDULED_TASK_NAME,
-                    xml_path.to_string_lossy()
-                );
-                run_elevated_and_wait("schtasks.exe", &args, SW_HIDE)
-            };
+                    "/XML",
+                    &xml_path.to_string_lossy(),
+                    "/F",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()
+                .and_then(|o| o.status.code())
+                .map(|c| c as u32);
 
             let _ = std::fs::remove_file(&xml_path);
 
@@ -563,24 +672,16 @@ mod win_impl {
                 set_startup_enabled(false);
                 Ok(())
             } else {
-                Err(
-                    "Failed to create elevated startup task (UAC declined or insufficient rights)."
-                        .to_string(),
-                )
+                Err("Failed to create elevated startup task.".to_string())
             }
         } else {
-            let exit_code = if is_running_as_administrator() {
-                Command::new("schtasks.exe")
-                    .args(["/Delete", "/TN", SCHEDULED_TASK_NAME, "/F"])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output()
-                    .ok()
-                    .and_then(|o| o.status.code())
-                    .map(|c| c as u32)
-            } else {
-                let args = format!("/Delete /TN \"{}\" /F", SCHEDULED_TASK_NAME);
-                run_elevated_and_wait("schtasks.exe", &args, SW_HIDE)
-            };
+            let exit_code = Command::new(&schtasks)
+                .args(["/Delete", "/TN", SCHEDULED_TASK_NAME, "/F"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .ok()
+                .and_then(|o| o.status.code())
+                .map(|c| c as u32);
 
             if exit_code == Some(0) || !is_elevated_startup_enabled() {
                 Ok(())

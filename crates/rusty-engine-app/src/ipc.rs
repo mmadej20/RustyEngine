@@ -127,20 +127,21 @@ impl IpcServerHandle {
         let thread = std::thread::Builder::new()
             .name("rusty-ipc-server".to_string())
             .spawn(move || {
+                const MAX_IPC_LINE_BYTES: u64 = 2 * 1024 * 1024;
                 while running.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                            let mut line = String::new();
-                            let read_ok = {
-                                let mut reader = BufReader::new(&stream);
-                                reader.read_line(&mut line).is_ok()
-                            };
-                            if !read_ok || line.is_empty() {
+                            let line = read_bounded_line(
+                                &stream,
+                                MAX_IPC_LINE_BYTES,
+                                Duration::from_secs(2),
+                            );
+                            let Some(line) = line else {
                                 continue;
-                            }
+                            };
                             let resp = match serde_json::from_str::<IpcEnvelope>(&line) {
                                 Ok(env) if env.token == expected_token => handler(env.command),
                                 Ok(_) => IpcResponse::Error("unauthorized".to_string()),
@@ -172,6 +173,40 @@ impl IpcServerHandle {
     pub fn join(mut self) {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+        }
+    }
+}
+
+fn read_bounded_line(stream: &TcpStream, max_bytes: u64, deadline_dur: Duration) -> Option<String> {
+    use std::io::Read;
+    let deadline = std::time::Instant::now() + deadline_dur;
+    let mut reader = BufReader::new(stream.take(max_bytes));
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => return None,
+            Ok(_) => {
+                if buf.ends_with(b"\n") {
+                    return String::from_utf8(buf).ok();
+                }
+                if buf.len() as u64 >= max_bytes {
+                    return None;
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+            }
+            Err(_) => return None,
         }
     }
 }

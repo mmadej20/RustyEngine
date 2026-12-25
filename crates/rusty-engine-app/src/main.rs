@@ -88,7 +88,11 @@ fn main() {
         let port = parse_arg_value(&args, "--ipc-port")
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(0);
-        let token = parse_arg_value(&args, "--ipc-token").unwrap_or_default();
+        let token = std::env::var("RUSTY_ENGINE_IPC_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| parse_arg_value(&args, "--ipc-token"))
+            .unwrap_or_default();
         if port != 0 && !token.is_empty() {
             gui::run_editor_client(port, token);
         }
@@ -510,13 +514,8 @@ fn main() {
             } else if let Some(server) = &ipc_server
                 && let Ok(exe) = std::env::current_exe()
                 && let Ok(child) = Command::new(exe)
-                    .args([
-                        "--editor",
-                        "--ipc-port",
-                        &server.port.to_string(),
-                        "--ipc-token",
-                        &server.token,
-                    ])
+                    .args(["--editor", "--ipc-port", &server.port.to_string()])
+                    .env("RUSTY_ENGINE_IPC_TOKEN", &server.token)
                     .spawn()
             {
                 editor_child = Some(child);

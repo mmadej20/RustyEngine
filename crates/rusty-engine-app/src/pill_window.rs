@@ -339,7 +339,7 @@ mod win_pill {
                         let flash_expired =
                             dpi_flash_deadline.is_some_and(|dl| std::time::Instant::now() >= dl);
                         let cur_rev = dirty_rev.load(Ordering::Relaxed);
-                        if cur_rev == last_rendered_rev && last_visible && !flash_expired {
+                        if cur_rev == last_rendered_rev && !flash_expired {
                             continue;
                         }
                         if flash_expired {

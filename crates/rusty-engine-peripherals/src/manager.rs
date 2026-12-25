@@ -147,7 +147,12 @@ impl PeripheralManager {
                 claim_id_vid_pid(&dev.id, &mut claimed_vid_pids);
             }
             if allow_slow {
-                slow_snapshot.extend(oem_list.clone());
+                slow_snapshot.extend(
+                    oem_list
+                        .iter()
+                        .filter(|d| is_slow_oem_device_id(&d.id))
+                        .cloned(),
+                );
                 if let Ok(mut guard) = self.last_slow_poll.lock() {
                     *guard = Some(now);
                 }
@@ -314,15 +319,38 @@ impl PeripheralManager {
     }
 }
 
+fn is_slow_oem_device_id(id: &str) -> bool {
+    id.starts_with("sonix:") || id.starts_with("compx:3554:")
+}
+
 fn claim_id_vid_pid(id: &str, claimed: &mut Vec<(u16, u16)>) {
-    let mut parts = id.split(':');
-    let _prefix = parts.next();
-    if let (Some(vid_hex), Some(pid_hex)) = (parts.next(), parts.next())
-        && let (Ok(vid), Ok(pid)) = (
-            u16::from_str_radix(vid_hex, 16),
-            u16::from_str_radix(pid_hex, 16),
-        )
-    {
-        claimed.push((vid, pid));
+    let parts: Vec<&str> = id.split(':').collect();
+    match parts.as_slice() {
+        [_, vid_hex, pid_hex] => {
+            if let (Ok(vid), Ok(pid)) = (
+                u16::from_str_radix(vid_hex, 16),
+                u16::from_str_radix(pid_hex, 16),
+            ) {
+                claimed.push((vid, pid));
+            }
+        }
+        [prefix, pid_hex] => {
+            let Ok(pid) = u16::from_str_radix(pid_hex, 16) else {
+                return;
+            };
+            match *prefix {
+                "corsair" => claimed.push((oem_families::VENDOR_CORSAIR, pid)),
+                "hyperx" => {
+                    claimed.push((oem_families::VENDOR_HYPERX_HP, pid));
+                    claimed.push((oem_families::VENDOR_HYPERX_KINGSTON, pid));
+                }
+                "asus-rog" => claimed.push((oem_families::VENDOR_ASUS_ROG, pid)),
+                "rongyuan" => claimed.push((oem_families::VENDOR_RONGYUAN, pid)),
+                "xenta" => claimed.push((oem_families::VENDOR_XENTA, pid)),
+                "sonix" => claimed.push((oem_families::VENDOR_SONIX, pid)),
+                _ => {}
+            }
+        }
+        _ => {}
     }
 }

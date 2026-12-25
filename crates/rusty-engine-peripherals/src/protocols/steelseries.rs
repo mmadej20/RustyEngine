@@ -258,7 +258,9 @@ pub fn parse_nova7_status_frame(data: &[u8]) -> Option<SteelSeriesBatteryReading
 }
 
 /// Decodes Arctis Nova Pro Wireless Base Station status frame (Report ID `0x06`, command `0xB0`).
-/// Byte 15 carries headset battery level (0..=8 steps or 0..=100%); 0 with offline flag indicates disconnected.
+/// Per HeadsetControl (`steelseries_arctis_nova_pro_wireless.hpp`):
+/// - `data[6]` (`slice[5]` after stripping `0x06`) carries headset battery level (0..=8 steps)
+/// - `data[15]` (`slice[14]`) carries connection status (`0x01` = offline, `0x02` = cable/charging, `0x08` = online)
 pub fn parse_nova_pro_status_frame(data: &[u8]) -> Option<SteelSeriesBatteryReading> {
     if data.len() < 16 {
         return None;
@@ -270,23 +272,21 @@ pub fn parse_nova_pro_status_frame(data: &[u8]) -> Option<SteelSeriesBatteryRead
     } else {
         return None;
     };
-    if slice.len() < 16 {
+    if slice.len() < 15 {
         return None;
     }
-    let raw = slice[15];
-    let connected = slice[1] != 0x00;
-    if !connected && raw == 0 {
+    let conn_status = slice[14];
+    if conn_status == 0x01 || conn_status == 0x00 {
         return Some(SteelSeriesBatteryReading::Offline);
     }
+    let raw = slice[5];
     let percent = if raw <= 8 {
         ((u16::from(raw) * 100) / 8).min(100) as u8
     } else {
         raw.min(100)
     };
-    Some(SteelSeriesBatteryReading::Available {
-        percent,
-        charging: false,
-    })
+    let charging = conn_status == 0x02;
+    Some(SteelSeriesBatteryReading::Available { percent, charging })
 }
 
 /// Polls all connected SteelSeries wireless devices (Arctis Nova 5/5X, Nova 7, Nova Pro, Aerox, Apex Pro TKL Wireless).
@@ -444,12 +444,14 @@ fn query_steelseries_peripheral(
     handle: &mut dyn crate::hid_transport::HidHandle,
     dev: &HidDeviceInfo,
 ) -> Option<SteelSeriesBatteryReading> {
-    let mut cmd = vec![0u8; dev.output_report_len.max(65)];
+    let out_len = exact_report_len(dev.output_report_len, 65, 2)?;
+    let mut cmd = vec![0u8; out_len];
     cmd[0] = 0x00;
     cmd[1] = 0xD2; // Read-only battery query for Aerox / Prime / Apex Pro TKL Wireless
     handle.write_output(&cmd).ok()?;
 
-    let mut buf = vec![0u8; dev.input_report_len.max(65)];
+    let in_len = exact_report_len(dev.input_report_len, 65, 3)?;
+    let mut buf = vec![0u8; in_len];
     let n = handle
         .read_input(&mut buf, Duration::from_millis(200))
         .ok()?;

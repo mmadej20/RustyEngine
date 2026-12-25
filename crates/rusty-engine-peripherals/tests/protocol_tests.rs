@@ -288,3 +288,37 @@ fn incott_hw_dpi_decodes_minimum_50_dpi_step() {
         Some(1600)
     );
 }
+
+#[test]
+fn steelseries_nova_pro_parses_headset_battery_and_status() {
+    let mut online = [0u8; 64];
+    online[0] = 0x06;
+    online[1] = 0xB0;
+    online[6] = 6; // 6/8 = 75%
+    online[15] = 0x08; // online
+    assert_eq!(
+        steelseries::parse_nova_pro_status_frame(&online),
+        Some(steelseries::SteelSeriesBatteryReading::Available {
+            percent: 75,
+            charging: false,
+        })
+    );
+
+    let mut charging = online;
+    charging[6] = 8; // 100%
+    charging[15] = 0x02; // cable/charging
+    assert_eq!(
+        steelseries::parse_nova_pro_status_frame(&charging),
+        Some(steelseries::SteelSeriesBatteryReading::Available {
+            percent: 100,
+            charging: true,
+        })
+    );
+
+    let mut offline = online;
+    offline[15] = 0x01; // offline
+    assert_eq!(
+        steelseries::parse_nova_pro_status_frame(&offline),
+        Some(steelseries::SteelSeriesBatteryReading::Offline)
+    );
+}
