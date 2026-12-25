@@ -85,12 +85,19 @@ rusty-engine-probe.exe --sensors
 
 # Machine-readable JSON output (combine with --list or --sensors)
 rusty-engine-probe.exe --list --json
+
+# Generate an Ed25519 keypair for signed GitHub Releases (Phase 5 updater verification)
+rusty-engine-probe.exe --keygen-release
 ```
+
+## In-App Updater
+
+RustyEngine checks GitHub Releases automatically every 24 hours (configurable under **Settings → Application Updates** or via the system tray menu) using native Windows **WinHTTP** (0 bytes idle RAM). Every download is verified against `SHA256SUMS.txt` (and strict **Ed25519** signature verification via `SHA256SUMS.txt.sig` when `RELEASE_SIGNING_PUBLIC_KEY` is configured in CI) and upgrades seamlessly for both **Inno Setup** installations and **Portable ZIP** folders.
 
 ## Documentation
 
 - [Supported Devices & Protocols](docs/SUPPORTED_DEVICES.md) — Tier 0 / Tier 1 / Tier 2 wireless peripheral matrix and how to request support for new hardware.
-- [Architecture & Design](docs/ARCHITECTURE.md) — Cargo workspace crates, RAM optimization strategy, anti-sleep cache, telemetry pipeline, and elevation model.
+- [Architecture & Design](docs/ARCHITECTURE.md) — Cargo workspace crates, RAM optimization strategy, anti-sleep cache, telemetry pipeline, elevation model, and Ed25519 updater design.
 - [Third-Party Notices](THIRD_PARTY_NOTICES.md) — License details and clean-room protocol references.
 
 ## Building from Source

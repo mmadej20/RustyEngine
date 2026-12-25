@@ -34,6 +34,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Unit & E2E Tests
+        env:
+          RUSTY_ENGINE_RELEASE_PUBKEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
         run: cargo test --workspace
 
       - name: Install Inno Setup 6
@@ -42,6 +44,9 @@ jobs:
 
       - name: Package Windows Installer (.exe) & Portable (.zip) with SHA256SUMS
         shell: pwsh
+        env:
+          RUSTY_ENGINE_RELEASE_PUBKEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
+          RUSTY_ENGINE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
         run: |
           $ver = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
           ./scripts/package.ps1 -Version $ver

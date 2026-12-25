@@ -85,8 +85,8 @@ pawnio\AMDFamily17.bin is the official signed module from PawnIO.Modules $pawnIo
 The driver is optional: it is needed only for AMD Ryzen CPU temperature and package power sensors.
 "@ | Out-File (Join-Path $stage 'PawnIO-NOTICE.txt') -Encoding ascii
 
-# 1. Portable ZIP
-$portableZip = Join-Path $dist "RustyEngine-$Version-win-x64-portable.zip"
+# 1. Portable ZIP (consistent clean version naming matching the .exe installer)
+$portableZip = Join-Path $dist "RustyEngine-$cleanVer-win-x64-portable.zip"
 if (Test-Path $portableZip) { Remove-Item $portableZip -Force }
 Compress-Archive "$stage/*" $portableZip
 
@@ -107,9 +107,22 @@ if (-not $SkipInstaller) {
     }
 }
 
-# 3. SHA256SUMS.txt
-Get-ChildItem $dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object {
+# 3. SHA256SUMS.txt (+ optional Ed25519 signature SHA256SUMS.txt.sig)
+$sumsPath = Join-Path $dist 'SHA256SUMS.txt'
+Get-ChildItem $dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' -and $_.Name -ne 'SHA256SUMS.txt.sig' } | ForEach-Object {
     "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
-} | Out-File (Join-Path $dist 'SHA256SUMS.txt') -Encoding ascii
+} | Out-File $sumsPath -Encoding ascii
+
+if ($env:RUSTY_ENGINE_SIGNING_KEY) {
+    $probeExe = Join-Path $targetRelease 'rusty-engine-probe.exe'
+    $sigPath = Join-Path $dist 'SHA256SUMS.txt.sig'
+    Write-Host "Signing SHA256SUMS.txt with Ed25519 release key..."
+    & $probeExe --sign-file $sumsPath --out $sigPath
+    if ($LASTEXITCODE -ne 0) { throw "Ed25519 signing failed with exit code $LASTEXITCODE" }
+    if ($env:RUSTY_ENGINE_RELEASE_PUBKEY) {
+        & $probeExe --verify-sig $sumsPath --sig $sigPath --pubkey $env:RUSTY_ENGINE_RELEASE_PUBKEY
+        if ($LASTEXITCODE -ne 0) { throw "Ed25519 self-verification failed with exit code $LASTEXITCODE" }
+    }
+}
 
 Get-ChildItem $dist | Select-Object Name, Length

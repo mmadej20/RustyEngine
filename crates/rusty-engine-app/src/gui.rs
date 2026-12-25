@@ -16,6 +16,7 @@ use rusty_engine_core::models::{
     WidgetSlotConfig, localize_screen_names,
 };
 use rusty_engine_core::peripherals::{DeviceStatus, PeripheralKind, PeripheralState};
+use rusty_engine_core::updater::{InstallMode, UpdateStatus};
 
 use crate::ipc::{EditorSnapshot, IpcClient, IpcCommand, IpcResponse};
 use crate::pill_renderer::PillRenderer;
@@ -247,6 +248,7 @@ struct RustyEditorApp {
     status_toast: Option<String>,
     pawnio_rx: Option<Receiver<PawnIoSetupResult>>,
     quit_daemon_on_exit: bool,
+    show_release_notes: bool,
 }
 
 impl RustyEditorApp {
@@ -282,6 +284,7 @@ impl RustyEditorApp {
             status_toast: None,
             pawnio_rx: None,
             quit_daemon_on_exit: false,
+            show_release_notes: false,
         }
     }
 
@@ -343,6 +346,10 @@ impl RustyEditorApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         let Some(snap) = latest else { return };
+        // Always sync daemon-owned updater cache timestamps / ETag / skipped version.
+        self.cfg.updater.last_checked_utc = snap.config.updater.last_checked_utc.clone();
+        self.cfg.updater.last_etag = snap.config.updater.last_etag.clone();
+        self.cfg.updater.skipped_version = snap.config.updater.skipped_version.clone();
         // Sync externally mutated pill flags (from tray / pill drag) ONLY when no local save is in flight
         // and the daemon revision strictly advanced past what we last applied / saved.
         if pending_saves == 0
@@ -458,6 +465,99 @@ impl eframe::App for RustyEditorApp {
                     }
                 });
             });
+
+            // Optional In-App Update banner (shown when a newer version is available or actively updating)
+            let upd_status_banner = self.snapshot.update_status.clone();
+            match &upd_status_banner {
+                UpdateStatus::Available(rel) => {
+                    ui.add_space(4.0);
+                    egui::Frame::group(ui.style())
+                        .fill(Color32::from_rgb(24, 38, 52))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.colored_label(
+                                    Color32::from_rgb(100, 210, 255),
+                                    Localizer::format("Updater_AvailableBanner", &[&rel.version]),
+                                );
+                                if ui.button(Localizer::get("Updater_UpdateNow")).clicked() {
+                                    self.send_command(IpcCommand::DownloadAndInstallUpdate);
+                                }
+                                if !rel.release_notes.is_empty()
+                                    && ui.button(Localizer::get("Updater_ReleaseNotes")).clicked()
+                                {
+                                    self.show_release_notes = !self.show_release_notes;
+                                }
+                                if ui.button(Localizer::get("Updater_OpenGitHub")).clicked() {
+                                    windows_sys::open_url(&rel.html_url);
+                                }
+                                if ui.button(Localizer::get("Updater_SkipVersion")).clicked() {
+                                    self.show_release_notes = false;
+                                    self.send_command(IpcCommand::SkipUpdateVersion(
+                                        rel.version.clone(),
+                                    ));
+                                }
+                            });
+                            if self.show_release_notes && !rel.release_notes.is_empty() {
+                                ui.add_space(4.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("banner_release_notes")
+                                    .max_height(110.0)
+                                    .show(ui, |ui| {
+                                        ui.label(&rel.release_notes);
+                                    });
+                            }
+                        });
+                }
+                UpdateStatus::Downloading {
+                    version,
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    ui.add_space(4.0);
+                    egui::Frame::group(ui.style())
+                        .fill(Color32::from_rgb(24, 38, 52))
+                        .show(ui, |ui| {
+                            let dl_mb = format!("{:.1}", *downloaded_bytes as f64 / 1_048_576.0);
+                            let tot_mb = format!("{:.1}", *total_bytes as f64 / 1_048_576.0);
+                            let frac = if *total_bytes > 0 {
+                                (*downloaded_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let pct = format!("{:.0}", frac * 100.0);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .text(Localizer::format(
+                                            "Updater_Downloading",
+                                            &[version, &dl_mb, &tot_mb, &pct],
+                                        ))
+                                        .desired_width(420.0),
+                                );
+                                if ui.button(Localizer::get("Updater_Cancel")).clicked() {
+                                    self.send_command(IpcCommand::CancelUpdateDownload);
+                                }
+                            });
+                        });
+                }
+                UpdateStatus::Verifying { version } => {
+                    ui.add_space(4.0);
+                    egui::Frame::group(ui.style())
+                        .fill(Color32::from_rgb(24, 38, 52))
+                        .show(ui, |ui| {
+                            ui.label(Localizer::format("Updater_Verifying", &[version]));
+                        });
+                }
+                UpdateStatus::LaunchingInstaller { version } => {
+                    ui.add_space(4.0);
+                    egui::Frame::group(ui.style())
+                        .fill(Color32::from_rgb(24, 48, 34))
+                        .show(ui, |ui| {
+                            ui.label(Localizer::format("Updater_Launching", &[version]));
+                        });
+                }
+                _ => {}
+            }
 
             // Optional PawnIO / Administrator banner
             if !self.snapshot.pawnio_installed || !self.snapshot.is_admin {
@@ -1472,6 +1572,96 @@ impl RustyEditorApp {
                 Localizer::get("Ui_MinimizeOnClose"),
             )
             .changed();
+
+        ui.separator();
+        ui.heading(Localizer::get("Updater_SectionTitle"));
+        let mode_label = match self.snapshot.install_mode {
+            InstallMode::InstalledPerMachine => Localizer::get("Updater_ModePerMachine"),
+            InstallMode::InstalledPerUser => Localizer::get("Updater_ModePerUser"),
+            InstallMode::Portable => Localizer::get("Updater_ModePortable"),
+        };
+        ui.label(Localizer::format(
+            "Updater_CurrentVersion",
+            &[&self.snapshot.app_version, &mode_label],
+        ));
+        ui.label(if self.snapshot.release_signing_enforced {
+            Localizer::get("Updater_VerifySigned")
+        } else {
+            Localizer::get("Updater_VerifySha256")
+        });
+        let last_checked_str = cfg
+            .updater
+            .last_checked_utc
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| {
+                dt.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_else(|| Localizer::get("Updater_NeverChecked"));
+        ui.label(Localizer::format(
+            "Updater_LastChecked",
+            &[&last_checked_str],
+        ));
+
+        *dirty |= ui
+            .checkbox(
+                &mut cfg.updater.auto_check_enabled,
+                Localizer::get("Updater_AutoCheck"),
+            )
+            .changed();
+        if ui
+            .checkbox(
+                &mut cfg.updater.include_prereleases,
+                Localizer::get("Updater_IncludePrereleases"),
+            )
+            .changed()
+        {
+            cfg.updater.last_etag = None;
+            *dirty = true;
+        }
+
+        let upd_busy = self.snapshot.update_status.is_busy();
+        let upd_status = self.snapshot.update_status.clone();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !upd_busy,
+                    egui::Button::new(Localizer::get("Updater_CheckNow")),
+                )
+                .clicked()
+            {
+                self.send_command(IpcCommand::CheckForUpdates);
+            }
+            match &upd_status {
+                UpdateStatus::Checking => {
+                    ui.label(Localizer::get("Updater_Checking"));
+                }
+                UpdateStatus::UpToDate => {
+                    ui.colored_label(
+                        Color32::from_rgb(76, 217, 130),
+                        Localizer::get("Updater_UpToDate"),
+                    );
+                }
+                UpdateStatus::Available(rel) => {
+                    ui.colored_label(
+                        Color32::from_rgb(100, 210, 255),
+                        Localizer::format("Updater_AvailableBanner", &[&rel.version]),
+                    );
+                    if ui.button(Localizer::get("Updater_UpdateNow")).clicked() {
+                        self.send_command(IpcCommand::DownloadAndInstallUpdate);
+                    }
+                }
+                UpdateStatus::Error(err) => {
+                    ui.colored_label(
+                        Color32::from_rgb(245, 86, 86),
+                        Localizer::format("Updater_Error", &[err]),
+                    );
+                }
+                _ => {}
+            }
+        });
     }
 }
 

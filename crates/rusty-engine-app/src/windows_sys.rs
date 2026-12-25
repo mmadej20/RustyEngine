@@ -171,7 +171,8 @@ mod win_impl {
         OpenEventW, OpenProcessToken, ReleaseMutex, SetEvent, WaitForSingleObject,
     };
     use windows::Win32::UI::Shell::{
-        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
+        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+        ShellExecuteW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, SW_HIDE, SW_SHOWNORMAL,
@@ -567,7 +568,7 @@ mod win_impl {
         }
     }
 
-    fn admin_temp_dir() -> Result<PathBuf, String> {
+    pub fn admin_temp_dir() -> Result<PathBuf, String> {
         use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
         let mut buf = [0u16; 260];
         let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
@@ -578,6 +579,86 @@ mod win_impl {
             }
         }
         Err("Unable to resolve admin-only %SystemRoot%\\Temp directory.".to_string())
+    }
+
+    /// Launches an executable elevated via UAC (`ShellExecuteExW("runas")`) without waiting for it to exit.
+    /// Returns `Err` immediately if UAC is cancelled or spawning fails.
+    pub fn launch_elevated_no_wait(file: &str, params: &str) -> Result<(), String> {
+        let verb = to_wide("runas");
+        let w_file = to_wide(file);
+        let w_params = to_wide(params);
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(w_file.as_ptr()),
+            lpParameters: PCWSTR(w_params.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe {
+            ShellExecuteExW(&mut sei)
+                .map_err(|_| "Elevation cancelled or failed to launch installer.".to_string())
+        }
+    }
+
+    /// Waits up to `timeout_ms` for process `pid` to terminate (used by portable self-update).
+    pub fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        if pid == 0 {
+            return;
+        }
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                let _guard = OwnedHandle(handle);
+                let _ = WaitForSingleObject(handle, timeout_ms);
+            }
+        }
+    }
+
+    /// Reads the Inno Setup `InstallLocation` for RustyEngine from HKLM or HKCU Uninstall registry.
+    pub fn read_inno_install_location(hklm: bool) -> Option<PathBuf> {
+        use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+        let root = if hklm {
+            HKEY_LOCAL_MACHINE
+        } else {
+            HKEY_CURRENT_USER
+        };
+        let subkey = to_wide(
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8E9D5B42-4A2F-4F87-9D6E-2D57F2A4C901}_is1",
+        );
+        let val_name = to_wide("InstallLocation");
+        let mut hkey = HKEY::default();
+        unsafe {
+            if RegOpenKeyExW(root, PCWSTR(subkey.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+                return None;
+            }
+            let mut kind = windows::Win32::System::Registry::REG_VALUE_TYPE::default();
+            let mut buf = [0u16; 520];
+            let mut byte_len = (buf.len() * 2) as u32;
+            let ok = RegQueryValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut byte_len),
+            )
+            .is_ok();
+            let _ = RegCloseKey(hkey);
+            if ok && kind == REG_SZ && byte_len >= 2 {
+                let wide_len = (byte_len as usize / 2).min(buf.len());
+                let end = buf[..wide_len]
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(wide_len);
+                let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+                if !s.is_empty() {
+                    return Some(PathBuf::from(s));
+                }
+            }
+        }
+        None
     }
 
     /// Returns true if the elevated `RustyEngine` Windows Scheduled Task exists.
@@ -797,6 +878,16 @@ mod win_impl {
     }
     pub fn set_elevated_startup_enabled(_enabled: bool) -> Result<(), String> {
         Ok(())
+    }
+    pub fn admin_temp_dir() -> Result<PathBuf, String> {
+        Ok(std::env::temp_dir())
+    }
+    pub fn launch_elevated_no_wait(_file: &str, _params: &str) -> Result<(), String> {
+        Err("Elevated launch is supported on Windows only".to_string())
+    }
+    pub fn wait_for_pid_exit(_pid: u32, _timeout_ms: u32) {}
+    pub fn read_inno_install_location(_hklm: bool) -> Option<PathBuf> {
+        None
     }
     pub fn run_pawnio_setup() -> PawnIoSetupResult {
         PawnIoSetupResult::NotInstalled

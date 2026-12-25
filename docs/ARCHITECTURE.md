@@ -89,3 +89,21 @@ Wireless gaming mice frequently stop answering queries or report `0%` once they 
 ### Config Migration (v2 → v3)
 
 On first launch, if `%AppData%\RustyEngine\config.json` does not exist but `%AppData%\SteelSeriesEngine.ResourceMonitor\config.json` does, `ConfigService` copies and upgrades the legacy configuration to schema v3 automatically while preserving all user OLED screens, slots, language preference, and refresh settings.
+
+## In-App Updater & Ed25519 Release Verification
+
+RustyEngine includes a zero-idle-RAM in-app updater powered by **GitHub Releases** and native **Windows WinHTTP** (Schannel TLS 1.2/1.3, automatic system proxy):
+
+- **Strict URL Allowlist**: Every request and HTTP 3xx redirect hop is validated manually (`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`) against `https://` + `api.github.com`, `github.com`, `objects.githubusercontent.com`, and `release-assets.githubusercontent.com`.
+- **Integrity & Authenticity (Fail-Closed)**:
+  - `SHA256SUMS.txt` verification is mandatory before launching any installer or extracting a portable archive.
+  - When `RUSTY_ENGINE_RELEASE_PUBKEY` (64 hex chars) is embedded at build time (via GitHub Actions repository variable `RELEASE_SIGNING_PUBLIC_KEY`), strict Ed25519 verification (`verify_strict`) of `SHA256SUMS.txt.sig` is mandatory.
+- **Upgrade Modes**:
+  - **Installed (Inno Setup 6)**: Detects per-machine (`HKLM`) vs per-user (`HKCU`) installs, runs `/VERYSILENT /RELAUNCHAFTERUPDATE`, waits gracefully for `Local\RustyEngine` to release, preserves tasks/config, and relaunches minimized.
+  - **Portable ZIP**: Extracts safely with Zip-Slip, symlink, entry-count, and size guards, launches the staged `RustyEngine.exe --apply-portable-update`, swaps allowlisted release files with `.old` rollback protection, and cleans up the staging directory on relaunch.
+- **Enabling Ed25519 Signing on GitHub Actions**:
+  1. Run `rusty-engine-probe --keygen-release` locally on a trusted machine.
+  2. Save the private key as GitHub Actions Secret `RELEASE_SIGNING_PRIVATE_KEY`.
+  3. Save the public key as GitHub Actions Variable `RELEASE_SIGNING_PUBLIC_KEY`.
+  4. Future release tags automatically embed the public key into `RustyEngine.exe` and attach `SHA256SUMS.txt.sig`.
+

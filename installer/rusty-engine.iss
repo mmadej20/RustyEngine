@@ -3,7 +3,7 @@
 ; optional autostart, optional official PawnIO driver install, and clean upgrades.
 
 #ifndef AppVersion
-  #define AppVersion "2.0.1"
+  #define AppVersion "2.1.0"
 #endif
 
 #ifndef StageDir
@@ -38,7 +38,6 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
-AppMutex=Local\RustyEngine
 CloseApplications=yes
 RestartApplications=no
 
@@ -121,6 +120,7 @@ Filename: "{app}\RustyEngine.exe"; Parameters: "--install-elevated-task"; Flags:
 Filename: "{app}\PawnIO_setup.exe"; Description: "{cm:TaskPawnIo}"; StatusMsg: "Installing PawnIO driver..."; Flags: shellexec waituntilterminated; Tasks: pawnio
 #endif
 Filename: "{app}\RustyEngine.exe"; Description: "{cm:LaunchAfterInstall}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\RustyEngine.exe"; Parameters: "--minimized"; Flags: nowait; Check: ShouldRelaunchAfterUpdate
 
 [UninstallRun]
 Filename: "schtasks.exe"; Parameters: "/Delete /TN ""RustyEngine"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveRustyEngineTask"
@@ -129,4 +129,61 @@ Filename: "schtasks.exe"; Parameters: "/Delete /TN ""RustyEngine"" /F"; Flags: r
 function NeedsPawnIo(): Boolean;
 begin
   Result := not RegKeyExists(HKLM, 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO');
+end;
+
+function ShouldRelaunchAfterUpdate(): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/RELAUNCHAFTERUPDATE') = 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function InitializeSetup(): Boolean;
+var
+  WaitedMs: Integer;
+begin
+  Result := True;
+  if ShouldRelaunchAfterUpdate() then
+  begin
+    WaitedMs := 0;
+    while CheckForMutexes('Local\RustyEngine') and (WaitedMs < 10000) do
+    begin
+      Sleep(100);
+      WaitedMs := WaitedMs + 100;
+    end;
+    if CheckForMutexes('Local\RustyEngine') then
+    begin
+      Result := False;
+      Exit;
+    end;
+    Sleep(300);
+  end
+  else
+  begin
+    while CheckForMutexes('Local\RustyEngine') do
+    begin
+      if WizardSilent() then
+      begin
+        Result := False;
+        Exit;
+      end;
+      if MsgBox(
+        FmtMessage(SetupMessage(msgSetupAppRunningError), ['RustyEngine']),
+        mbError,
+        MB_RETRYCANCEL
+      ) = IDCANCEL then
+      begin
+        Result := False;
+        Exit;
+      end;
+    end;
+  end;
 end;
