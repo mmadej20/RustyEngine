@@ -41,13 +41,13 @@ mod win_pill {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
         GetSystemMetrics, GetWindowLongW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
-        LoadCursorW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
-        RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetWindowLongW, SetWindowPos, ShowWindow,
-        TranslateMessage, ULW_ALPHA, UnregisterClassW, UpdateLayeredWindow, WM_CAPTURECHANGED,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-        WS_POPUP,
+        LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+        PeekMessageW, QS_ALLINPUT, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
+        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
+        SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UnregisterClassW,
+        UpdateLayeredWindow, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::PCWSTR;
 
@@ -117,7 +117,7 @@ mod win_pill {
                     LRESULT(0)
                 }
                 WM_MOUSEMOVE => {
-                    if let Ok(guard) = DRAG_STATE.try_lock()
+                    let target_pos = if let Ok(guard) = DRAG_STATE.try_lock()
                         && let Some(st) = guard.as_ref()
                         && st.dragging
                     {
@@ -144,38 +144,59 @@ mod win_pill {
                         } else if (work.bottom - (ny + wh)).abs() < 12 {
                             ny = work.bottom - wh - 8;
                         }
-
-                        let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                        Some((nx, ny))
+                    } else {
+                        None
+                    };
+                    // Lock released before SetWindowPos; SWP_NOZORDER preserves topmost flag.
+                    if let Some((nx, ny)) = target_pos {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            nx,
+                            ny,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                        );
                     }
                     LRESULT(0)
                 }
                 WM_LBUTTONUP => {
-                    let mut was_dragging = false;
-                    let mut cb = None;
+                    let mut dragged_from: Option<(i32, i32, PillCallback)> = None;
                     if let Ok(mut guard) = DRAG_STATE.try_lock()
                         && let Some(st) = guard.as_mut()
                         && st.dragging
                     {
                         st.dragging = false;
-                        was_dragging = true;
-                        cb = Some(Arc::clone(&st.callback));
+                        dragged_from = Some((st.win_x, st.win_y, Arc::clone(&st.callback)));
                     }
                     // Lock is released here. ReleaseCapture() re-enters this wndproc via WM_CAPTURECHANGED.
-                    if was_dragging {
+                    if let Some((orig_x, orig_y, cb)) = dragged_from {
                         let _ = ReleaseCapture();
                         let mut rc = RECT::default();
                         let _ = GetWindowRect(hwnd, &mut rc);
-                        if let Some(cb) = cb {
+                        if (rc.left, rc.top) != (orig_x, orig_y) {
                             cb(PillCommand::PositionChanged(rc.left, rc.top));
                         }
                     }
                     LRESULT(0)
                 }
                 WM_CAPTURECHANGED => {
+                    let mut interrupted_from: Option<(i32, i32, PillCallback)> = None;
                     if let Ok(mut guard) = DRAG_STATE.try_lock()
                         && let Some(st) = guard.as_mut()
+                        && st.dragging
                     {
                         st.dragging = false;
+                        interrupted_from = Some((st.win_x, st.win_y, Arc::clone(&st.callback)));
+                    }
+                    if let Some((orig_x, orig_y, cb)) = interrupted_from {
+                        let mut rc = RECT::default();
+                        let _ = GetWindowRect(hwnd, &mut rc);
+                        if (rc.left, rc.top) != (orig_x, orig_y) {
+                            cb(PillCommand::PositionChanged(rc.left, rc.top));
+                        }
                     }
                     LRESULT(0)
                 }
@@ -345,11 +366,19 @@ mod win_pill {
                     let mut last_rendered_rev = u64::MAX;
                     let mut last_visible = false;
                     let mut dpi_flash_deadline: Option<std::time::Instant> = None;
+                    let mut retry_soon = false;
 
                     while running.load(Ordering::Relaxed) {
                         // Event-driven wait: wakes immediately on Win32 mouse/drag input (native 60-240Hz!),
-                        // and checks dirty_rev every 250ms when idle (0 allocations while nothing changes).
-                        let _ = MsgWaitForMultipleObjects(None, false, 250, QS_ALLINPUT);
+                        // and checks dirty_rev every 250ms when idle (or 15ms if a snapshot try_lock contended).
+                        let wait_ms = if retry_soon { 15 } else { 250 };
+                        let _ = MsgWaitForMultipleObjectsEx(
+                            None,
+                            wait_ms,
+                            QS_ALLINPUT,
+                            MWMO_INPUTAVAILABLE,
+                        );
+                        retry_soon = false;
 
                         let mut msg = MSG::default();
                         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -367,17 +396,23 @@ mod win_pill {
                             dpi_flash_deadline = None;
                         }
 
-                        // Never block the message pump on shared state: retry on the next tick instead.
-                        let (Ok(cfg_guard), Ok(periph_guard)) =
-                            (config.try_lock(), peripherals.try_lock())
-                        else {
-                            std::thread::sleep(std::time::Duration::from_millis(15));
-                            continue;
+                        // Never block the message pump on shared state: retry via 15ms MsgWait instead of sleeping.
+                        let cfg_snap = match config.try_lock() {
+                            Ok(g) => g.clone(),
+                            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().clone(),
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                retry_soon = true;
+                                continue;
+                            }
                         };
-                        let cfg_snap = cfg_guard.clone();
-                        let periph_snap = periph_guard.clone();
-                        drop(cfg_guard);
-                        drop(periph_guard);
+                        let periph_snap = match peripherals.try_lock() {
+                            Ok(g) => g.clone(),
+                            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().clone(),
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                retry_soon = true;
+                                continue;
+                            }
+                        };
 
                         if let Ok(mut guard) = DRAG_STATE.lock()
                             && let Some(st) = guard.as_mut()
@@ -396,7 +431,7 @@ mod win_pill {
                                     default_y,
                                     0,
                                     0,
-                                    SWP_NOSIZE | SWP_NOACTIVATE,
+                                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
                                 );
                             }
                             last_cfg_pos = cur_cfg_pos;

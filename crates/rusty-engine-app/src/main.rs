@@ -198,57 +198,78 @@ fn main() {
             .expect("spawn scheduler worker")
     };
 
-    // 3. Background Native Win32 Floating Pill Widget Thread
+    // 3. Single shared debounced config saver (prevents concurrent .tmp collisions, stale overwrites,
+    //    and blocking disk I/O in WndProc, IPC, or tray menu handlers). Always saves the LATEST config
+    //    and is cleanly flushed & joined on exit.
+    let config_rev = Arc::new(AtomicU64::new(1));
+    let (save_tx_raw, save_rx) = std::sync::mpsc::channel::<()>();
+    let save_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>> =
+        Arc::new(Mutex::new(Some(save_tx_raw)));
+    let saver_handle = {
+        let cfg = Arc::clone(&config);
+        let cfg_svc = Arc::clone(&config_service);
+        std::thread::Builder::new()
+            .name("rusty-config-saver".to_string())
+            .spawn(move || {
+                while save_rx.recv().is_ok() {
+                    while save_rx.recv_timeout(Duration::from_millis(250)).is_ok() {}
+                    let latest = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let _ = cfg_svc.save(&latest);
+                }
+            })
+            .expect("spawn config saver worker")
+    };
+    let request_config_save = {
+        let save_tx = Arc::clone(&save_tx);
+        Arc::new(move || {
+            if let Ok(guard) = save_tx.lock()
+                && let Some(tx) = guard.as_ref()
+            {
+                let _ = tx.send(());
+            }
+        })
+    };
+
+    // 4. Background Native Win32 Floating Pill Widget Thread
     let pill_callback: pill_window::PillCallback = {
         let cfg = Arc::clone(&config);
+        let rev = Arc::clone(&config_rev);
         let sched = Arc::clone(&scheduler);
         let dirty = Arc::clone(&pill_dirty);
         let open_flag = Arc::clone(&open_editor_requested);
-        // Disk I/O must never run inside the Win32 window procedure: debounce saves on a worker thread.
-        let (save_tx, save_rx) =
-            std::sync::mpsc::channel::<Box<rusty_engine_core::models::AppConfig>>();
-        {
-            let cfg_svc = Arc::clone(&config_service);
-            let _ = std::thread::Builder::new()
-                .name("rusty-config-saver".to_string())
-                .spawn(move || {
-                    while let Ok(mut latest) = save_rx.recv() {
-                        while let Ok(next) = save_rx.recv_timeout(Duration::from_millis(300)) {
-                            latest = next;
-                        }
-                        let _ = cfg_svc.save(&latest);
-                    }
-                });
-        }
-        let save_tx = std::sync::Mutex::new(save_tx);
-        let queue_save = move |c: &rusty_engine_core::models::AppConfig| {
-            if let Ok(tx) = save_tx.lock() {
-                let _ = tx.send(Box::new(c.clone())).is_ok();
-            }
-        };
+        let queue_save = Arc::clone(&request_config_save);
         Arc::new(move |cmd| match cmd {
             PillCommand::OpenEditor => open_flag.store(true, Ordering::Relaxed),
             PillCommand::ToggleLock => {
                 if let Ok(mut c) = cfg.lock() {
                     c.pill_widget.lock_position = !c.pill_widget.lock_position;
-                    sched.update_config(c.clone());
-                    queue_save(&c);
+                    let snap = c.clone();
+                    drop(c);
+                    rev.fetch_add(1, Ordering::AcqRel);
+                    sched.update_config(snap);
+                    queue_save();
                     dirty.fetch_add(1, Ordering::Relaxed);
                 }
             }
             PillCommand::ToggleClickThrough => {
                 if let Ok(mut c) = cfg.lock() {
                     c.pill_widget.click_through = !c.pill_widget.click_through;
-                    sched.update_config(c.clone());
-                    queue_save(&c);
+                    let snap = c.clone();
+                    drop(c);
+                    rev.fetch_add(1, Ordering::AcqRel);
+                    sched.update_config(snap);
+                    queue_save();
                     dirty.fetch_add(1, Ordering::Relaxed);
                 }
             }
             PillCommand::HidePill => {
                 if let Ok(mut c) = cfg.lock() {
                     c.pill_widget.enabled = false;
-                    sched.update_config(c.clone());
-                    queue_save(&c);
+                    let snap = c.clone();
+                    drop(c);
+                    rev.fetch_add(1, Ordering::AcqRel);
+                    sched.update_config(snap);
+                    queue_save();
                     dirty.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -256,8 +277,11 @@ fn main() {
                 if let Ok(mut c) = cfg.lock() {
                     c.pill_widget.pos_x = Some(x);
                     c.pill_widget.pos_y = Some(y);
-                    sched.update_config(c.clone());
-                    queue_save(&c);
+                    let snap = c.clone();
+                    drop(c);
+                    rev.fetch_add(1, Ordering::AcqRel);
+                    sched.update_config(snap);
+                    queue_save();
                     dirty.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -271,20 +295,24 @@ fn main() {
         pill_callback,
     );
 
-    // 4. Loopback IPC Server for the short-lived `--editor` child process
+    // 5. Loopback IPC Server for the short-lived `--editor` child process
     let ipc_server = {
         let cfg = Arc::clone(&config);
+        let rev = Arc::clone(&config_rev);
         let periphs = Arc::clone(&peripherals);
         let mgr = Arc::clone(&peripheral_manager);
         let sched = Arc::clone(&scheduler);
         let lf = Arc::clone(&last_frame);
-        let cfg_svc = Arc::clone(&config_service);
+        let queue_save = Arc::clone(&request_config_save);
         let dirty = Arc::clone(&pill_dirty);
         let run = Arc::clone(&running);
         let focus_flag = Arc::clone(&editor_focus_requested);
         IpcServerHandle::spawn(Arc::clone(&running), move |cmd| match cmd {
             IpcCommand::GetState => {
-                let c = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let (c, cur_rev) = {
+                    let g = cfg.lock().unwrap_or_else(|e| e.into_inner());
+                    (g.clone(), rev.load(Ordering::Acquire))
+                };
                 let p = periphs.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let gs = sched.gamesense().status();
                 let gs_state = match gs.state {
@@ -339,6 +367,7 @@ fn main() {
 
                 IpcResponse::State(Box::new(EditorSnapshot {
                     config: c,
+                    config_rev: cur_rev,
                     peripherals: p,
                     gamesense_state: gs_state,
                     gamesense_error: gs.last_error,
@@ -367,7 +396,8 @@ fn main() {
                 let mut incoming = *incoming_box;
                 ConfigService::normalize(&mut incoming);
                 Localizer::set_language_opt(incoming.language.as_deref());
-                if let Ok(mut guard) = cfg.lock() {
+                let new_rev = {
+                    let mut guard = cfg.lock().unwrap_or_else(|e| e.into_inner());
                     if !reset_pill_position {
                         // Preserve live dragged pill coordinates so editor edits never race with drag.
                         incoming.pill_widget.pos_x = guard.pill_widget.pos_x;
@@ -377,11 +407,14 @@ fn main() {
                         incoming.pill_widget.pos_y = None;
                     }
                     *guard = incoming.clone();
-                }
-                sched.update_config(incoming.clone());
-                let _ = cfg_svc.save(&incoming);
+                    rev.fetch_add(1, Ordering::AcqRel) + 1
+                };
+                sched.update_config(incoming);
+                queue_save();
                 dirty.fetch_add(1, Ordering::Relaxed);
-                IpcResponse::Ok
+                IpcResponse::Saved {
+                    config_rev: new_rev,
+                }
             }
             IpcCommand::NextScreen => {
                 sched.next_screen();
@@ -418,9 +451,9 @@ fn main() {
         .ok()
     };
 
-    // 5. System Tray Menu (native Win32 tray-icon + muda)
+    // 6. System Tray Menu (native Win32 tray-icon + muda)
     let menu = Menu::new();
-    let item_open = MenuItem::new("Open RustyEngine", true, None);
+    let item_open = MenuItem::new(Localizer::format("Tray_Open", &["RustyEngine"]), true, None);
     let item_pause = MenuItem::new(Localizer::get("Tray_Pause"), true, None);
     let item_next = MenuItem::new(Localizer::get("Tray_Next"), true, None);
     let item_prev = MenuItem::new(Localizer::get("Tray_Previous"), true, None);
@@ -452,6 +485,7 @@ fn main() {
 
     let mut editor_child: Option<Child> = None;
     let mut last_tray_paused = false;
+    let mut last_tray_lang = Localizer::current_language();
 
     // Main lightweight non-blocking daemon loop:
     // Tray menus, SingleInstanceGuard events, and Pill callbacks are NEVER starved while the editor is open!
@@ -473,7 +507,23 @@ fn main() {
         }
 
         let is_paused = scheduler.is_paused();
-        if is_paused != last_tray_paused {
+        let cur_lang = Localizer::current_language();
+        if cur_lang != last_tray_lang {
+            item_open.set_text(Localizer::format("Tray_Open", &["RustyEngine"]));
+            item_pause.set_text(if is_paused {
+                Localizer::get("Tray_Resume")
+            } else {
+                Localizer::get("Tray_Pause")
+            });
+            item_next.set_text(Localizer::get("Tray_Next"));
+            item_prev.set_text(Localizer::get("Tray_Previous"));
+            item_pill.set_text(Localizer::get("Tray_TogglePill"));
+            item_pill_lock.set_text(Localizer::get("Tray_LockPill"));
+            item_pill_ct.set_text(Localizer::get("Tray_ClickThroughPill"));
+            item_exit.set_text(Localizer::get("Tray_Exit"));
+            last_tray_lang = cur_lang;
+            last_tray_paused = is_paused;
+        } else if is_paused != last_tray_paused {
             item_pause.set_text(if is_paused {
                 Localizer::get("Tray_Resume")
             } else {
@@ -505,22 +555,31 @@ fn main() {
             } else if ev.id == item_pill.id() {
                 if let Ok(mut c) = config.lock() {
                     c.pill_widget.enabled = !c.pill_widget.enabled;
-                    scheduler.update_config(c.clone());
-                    let _ = config_service.save(&c);
+                    let snap = c.clone();
+                    drop(c);
+                    config_rev.fetch_add(1, Ordering::AcqRel);
+                    scheduler.update_config(snap);
+                    request_config_save();
                     pill_dirty.fetch_add(1, Ordering::Relaxed);
                 }
             } else if ev.id == item_pill_lock.id() {
                 if let Ok(mut c) = config.lock() {
                     c.pill_widget.lock_position = !c.pill_widget.lock_position;
-                    scheduler.update_config(c.clone());
-                    let _ = config_service.save(&c);
+                    let snap = c.clone();
+                    drop(c);
+                    config_rev.fetch_add(1, Ordering::AcqRel);
+                    scheduler.update_config(snap);
+                    request_config_save();
                     pill_dirty.fetch_add(1, Ordering::Relaxed);
                 }
             } else if ev.id == item_pill_ct.id() {
                 if let Ok(mut c) = config.lock() {
                     c.pill_widget.click_through = !c.pill_widget.click_through;
-                    scheduler.update_config(c.clone());
-                    let _ = config_service.save(&c);
+                    let snap = c.clone();
+                    drop(c);
+                    config_rev.fetch_add(1, Ordering::AcqRel);
+                    scheduler.update_config(snap);
+                    request_config_save();
                     pill_dirty.fetch_add(1, Ordering::Relaxed);
                 }
             } else if ev.id == item_exit.id() {
@@ -571,5 +630,8 @@ fn main() {
     let _ = periph_handle.join();
     let _ = sched_handle.join();
     let _ = pill_handle.join();
+    // Close the config saver channel and flush any pending write before exiting.
+    save_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let _ = saver_handle.join();
     drop(guard);
 }

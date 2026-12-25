@@ -40,6 +40,7 @@ pub enum IpcCommand {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EditorSnapshot {
     pub config: AppConfig,
+    pub config_rev: u64,
     pub peripherals: Vec<PeripheralState>,
     pub gamesense_state: String,
     pub gamesense_error: Option<String>,
@@ -64,6 +65,7 @@ pub struct EditorSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcResponse {
     State(Box<EditorSnapshot>),
+    Saved { config_rev: u64 },
     Ok,
     DiagnosticReport(String),
     Error(String),

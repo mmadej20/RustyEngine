@@ -62,9 +62,15 @@ impl CpuLoadSampler {
     pub fn sample(&self) -> Option<f32> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        let cur = read_system_times()?;
+        if let Some((t, _)) = st.last
+            && now.duration_since(t) < MIN_SAMPLE_INTERVAL
+        {
+            return st.last_value;
+        }
+        let Some(cur) = read_system_times() else {
+            return st.last_value;
+        };
         match st.last {
-            Some((t, _)) if now.duration_since(t) < MIN_SAMPLE_INTERVAL => st.last_value,
             Some((_, prev)) => {
                 let v = cpu_load_from_deltas(prev, cur);
                 st.last = Some((now, cur));
