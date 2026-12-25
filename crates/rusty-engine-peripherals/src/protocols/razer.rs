@@ -12,7 +12,7 @@ pub const VENDOR_RAZER: u16 = 0x1532;
 
 /// Known Razer BlackShark V3 / V3 Pro PIDs that must not be polled more often than every 5 minutes.
 pub fn is_razer_rate_limited_headset(pid: u16) -> bool {
-    matches!(pid, 0x0577 | 0x0578 | 0x0579)
+    matches!(pid, 0x0577..=0x0579)
 }
 
 /// Builds a standard 90-byte Razer HID Feature Report (plus leading report ID 0x00 = 91 bytes).

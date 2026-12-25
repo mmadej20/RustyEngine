@@ -229,7 +229,7 @@ mod win_impl {
                     }
                     let delta = cur.wrapping_sub(prev) as f64;
                     let w = (delta * unit) / dt;
-                    (w >= 0.0 && w < 500.0).then_some(w as f32)
+                    (0.0..500.0).contains(&w).then_some(w as f32)
                 });
                 self.last_energy_raw = Some((cur, now));
                 watts

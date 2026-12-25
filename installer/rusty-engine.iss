@@ -48,9 +48,21 @@ Name: "polish"; MessagesFile: "compiler:Languages\Polish.isl"
 Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
 
 [CustomMessages]
-english.TaskAutostart=Start RustyEngine automatically with Windows (minimized to tray)
-polish.TaskAutostart=Uruchamiaj RustyEngine automatycznie z Windows (w zasobniku)
-ukrainian.TaskAutostart=Запускати RustyEngine автоматично з Windows (у треї)
+english.GroupAutostart=Windows Startup:
+polish.GroupAutostart=Autostart systemu Windows:
+ukrainian.GroupAutostart=Автозапуск Windows:
+
+english.TaskAutostartGroup=Start RustyEngine automatically with Windows (minimized to tray)
+polish.TaskAutostartGroup=Uruchamiaj RustyEngine automatycznie z Windows (w zasobniku)
+ukrainian.TaskAutostartGroup=Запускати RustyEngine автоматично з Windows (у треї)
+
+english.TaskAutostart=Standard user (HKCU Run)
+polish.TaskAutostart=Zwykły użytkownik (HKCU Run)
+ukrainian.TaskAutostart=Звичайний користувач (HKCU Run)
+
+english.TaskAutostartAdmin=As Administrator via Task Scheduler (no UAC prompt, full CPU sensors)
+polish.TaskAutostartAdmin=Jako Administrator przez Harmonogram Zadań (bez UAC, pełne sensory CPU)
+ukrainian.TaskAutostartAdmin=Як Адміністратор через Планувальник завдань (без UAC, повні сенсори CPU)
 
 english.TaskPawnIo=Install PawnIO driver (optional — enables CPU temperature, power & fan sensors)
 polish.TaskPawnIo=Zainstaluj sterownik PawnIO (opcjonalnie — temperatury i moc CPU oraz wentylatory)
@@ -65,7 +77,9 @@ polish.LaunchAfterInstall=Uruchom RustyEngine teraz
 ukrainian.LaunchAfterInstall=Запустити RustyEngine зараз
 
 [Tasks]
-Name: "autostart"; Description: "{cm:TaskAutostart}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "autostart"; Description: "{cm:TaskAutostartGroup}"; GroupDescription: "{cm:GroupAutostart}"
+Name: "autostart\standard"; Description: "{cm:TaskAutostart}"; GroupDescription: "{cm:GroupAutostart}"; Flags: exclusive
+Name: "autostart\admin"; Description: "{cm:TaskAutostartAdmin}"; GroupDescription: "{cm:GroupAutostart}"; Flags: exclusive unchecked; Check: IsAdminInstallMode
 Name: "desktopicon"; Description: "{cm:TaskDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "pawnio"; Description: "{cm:TaskPawnIo}"; GroupDescription: "Optional Hardware Driver"; Check: NeedsPawnIo
 
@@ -86,12 +100,16 @@ Name: "{autodesktop}\RustyEngine"; Filename: "{app}\RustyEngine.exe"; Tasks: des
 ; Clean up legacy SteelSeriesEngine.ResourceMonitor startup entry during migration
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "SteelSeriesEngine.ResourceMonitor"; Flags: deletevalue
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "SteelSeries.SysMonitor"; Flags: deletevalue
-; Register RustyEngine autostart when selected
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "RustyEngine"; ValueData: """{app}\RustyEngine.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart
+; Register RustyEngine standard autostart when selected
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "RustyEngine"; ValueData: """{app}\RustyEngine.exe"" --minimized"; Flags: uninsdeletevalue; Tasks: autostart\standard
 
 [Run]
+Filename: "{app}\RustyEngine.exe"; Parameters: "--install-elevated-task"; Flags: runhidden waituntilterminated; Tasks: autostart\admin
 Filename: "{app}\PawnIO_setup.exe"; Description: "{cm:TaskPawnIo}"; StatusMsg: "Installing PawnIO driver..."; Flags: shellexec waituntilterminated; Tasks: pawnio
 Filename: "{app}\RustyEngine.exe"; Description: "{cm:LaunchAfterInstall}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "schtasks.exe"; Parameters: "/Delete /TN ""RustyEngine"" /F"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveRustyEngineTask"
 
 [Code]
 function NeedsPawnIo(): Boolean;

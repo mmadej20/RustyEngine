@@ -133,10 +133,11 @@ pub fn read_hwinfo_shared_memory() -> Option<HwinfoSnapshot> {
                 && (lower.contains("cpu package power") || lower.contains("package power"))
             {
                 out.cpu_power_watts = Some(val);
-            } else if r_type == 3 && val > 50.0 {
-                if out.primary_fan_rpm.is_none() || lower.contains("cpu") {
-                    out.primary_fan_rpm = Some(val);
-                }
+            } else if r_type == 3
+                && val > 50.0
+                && (out.primary_fan_rpm.is_none() || lower.contains("cpu"))
+            {
+                out.primary_fan_rpm = Some(val);
             }
 
             out.sensors.push(SensorInfo {

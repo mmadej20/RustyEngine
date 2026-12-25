@@ -193,6 +193,7 @@
   "Settings_Reset": "Restore defaults",
   "Settings_StartMinimized": "Start minimized to tray",
   "Settings_StartWithWindows": "Start automatically with Windows",
+  "Settings_StartElevated": "Start with Windows as Administrator (Task Scheduler — no UAC prompt)",
   "Settings_TemperatureUnit": "Temperature unit",
   "Settings_UnitsSection": "Units and data sources",
   "Settings_UseGlobalDuration": "Use one shared duration for all screens",

@@ -13,109 +13,110 @@ pub struct ConfigPresets;
 
 impl ConfigPresets {
     pub fn create_default() -> AppConfig {
-        let mut cfg = AppConfig::default();
-        cfg.screens = vec![
-            ScreenConfig {
-                id: Uuid::new_v4().simple().to_string(),
-                name: ScreenNames::get(ScreenNames::CPU_GPU),
-                name_key: Some(ScreenNames::CPU_GPU.to_string()),
-                enabled: true,
-                duration_seconds: 5,
-                layout: LayoutTemplate::TwoLines,
-                show_icons: true,
-                show_dividers: true,
-                invert_colors: false,
-                slots: vec![
-                    WidgetSlotConfig {
+        AppConfig {
+            screens: vec![
+                ScreenConfig {
+                    id: Uuid::new_v4().simple().to_string(),
+                    name: ScreenNames::get(ScreenNames::CPU_GPU),
+                    name_key: Some(ScreenNames::CPU_GPU.to_string()),
+                    enabled: true,
+                    duration_seconds: 5,
+                    layout: LayoutTemplate::TwoLines,
+                    show_icons: true,
+                    show_dividers: true,
+                    invert_colors: false,
+                    slots: vec![
+                        WidgetSlotConfig {
+                            primary_metric: MetricType::CpuLoad,
+                            secondary_metric: MetricType::CpuTemp,
+                            custom_label: Some("CPU".to_string()),
+                            show_progress_bar: true,
+                            show_icon: true,
+                            ..Default::default()
+                        },
+                        WidgetSlotConfig {
+                            primary_metric: MetricType::GpuLoad,
+                            secondary_metric: MetricType::GpuTemp,
+                            custom_label: Some("GPU".to_string()),
+                            show_progress_bar: true,
+                            show_icon: true,
+                            ..Default::default()
+                        },
+                    ],
+                },
+                Self::create_peripherals_screen(),
+                ScreenConfig {
+                    id: Uuid::new_v4().simple().to_string(),
+                    name: ScreenNames::get(ScreenNames::RAM_NETWORK),
+                    name_key: Some(ScreenNames::RAM_NETWORK.to_string()),
+                    enabled: true,
+                    duration_seconds: 4,
+                    layout: LayoutTemplate::ThreeLines,
+                    show_icons: true,
+                    show_dividers: false,
+                    invert_colors: false,
+                    slots: vec![
+                        WidgetSlotConfig {
+                            primary_metric: MetricType::RamUsedTotal,
+                            secondary_metric: MetricType::RamPercent,
+                            custom_label: Some("RAM".to_string()),
+                            show_icon: true,
+                            ..Default::default()
+                        },
+                        WidgetSlotConfig {
+                            primary_metric: MetricType::NetworkDownload,
+                            custom_label: Some("DL".to_string()),
+                            show_icon: true,
+                            ..Default::default()
+                        },
+                        WidgetSlotConfig {
+                            primary_metric: MetricType::NetworkUpload,
+                            custom_label: Some("UL".to_string()),
+                            show_icon: true,
+                            ..Default::default()
+                        },
+                    ],
+                },
+                ScreenConfig {
+                    id: Uuid::new_v4().simple().to_string(),
+                    name: ScreenNames::get(ScreenNames::CPU_GRAPH),
+                    name_key: Some(ScreenNames::CPU_GRAPH.to_string()),
+                    enabled: true,
+                    duration_seconds: 6,
+                    layout: LayoutTemplate::Sparkline,
+                    show_icons: true,
+                    show_dividers: true,
+                    invert_colors: false,
+                    slots: vec![WidgetSlotConfig {
                         primary_metric: MetricType::CpuLoad,
                         secondary_metric: MetricType::CpuTemp,
                         custom_label: Some("CPU".to_string()),
-                        show_progress_bar: true,
                         show_icon: true,
+                        sparkline_style: SparklineStyle::FilledArea,
                         ..Default::default()
-                    },
-                    WidgetSlotConfig {
-                        primary_metric: MetricType::GpuLoad,
-                        secondary_metric: MetricType::GpuTemp,
-                        custom_label: Some("GPU".to_string()),
-                        show_progress_bar: true,
-                        show_icon: true,
+                    }],
+                },
+                ScreenConfig {
+                    id: Uuid::new_v4().simple().to_string(),
+                    name: ScreenNames::get(ScreenNames::CLOCK_DATE),
+                    name_key: Some(ScreenNames::CLOCK_DATE.to_string()),
+                    enabled: true,
+                    duration_seconds: 4,
+                    layout: LayoutTemplate::HeroSingle,
+                    show_icons: false,
+                    show_dividers: true,
+                    invert_colors: false,
+                    slots: vec![WidgetSlotConfig {
+                        primary_metric: MetricType::ClockTime,
+                        secondary_metric: MetricType::ClockDate,
+                        custom_label: Some(String::new()),
+                        show_icon: false,
                         ..Default::default()
-                    },
-                ],
-            },
-            Self::create_peripherals_screen(),
-            ScreenConfig {
-                id: Uuid::new_v4().simple().to_string(),
-                name: ScreenNames::get(ScreenNames::RAM_NETWORK),
-                name_key: Some(ScreenNames::RAM_NETWORK.to_string()),
-                enabled: true,
-                duration_seconds: 4,
-                layout: LayoutTemplate::ThreeLines,
-                show_icons: true,
-                show_dividers: false,
-                invert_colors: false,
-                slots: vec![
-                    WidgetSlotConfig {
-                        primary_metric: MetricType::RamUsedTotal,
-                        secondary_metric: MetricType::RamPercent,
-                        custom_label: Some("RAM".to_string()),
-                        show_icon: true,
-                        ..Default::default()
-                    },
-                    WidgetSlotConfig {
-                        primary_metric: MetricType::NetworkDownload,
-                        custom_label: Some("DL".to_string()),
-                        show_icon: true,
-                        ..Default::default()
-                    },
-                    WidgetSlotConfig {
-                        primary_metric: MetricType::NetworkUpload,
-                        custom_label: Some("UL".to_string()),
-                        show_icon: true,
-                        ..Default::default()
-                    },
-                ],
-            },
-            ScreenConfig {
-                id: Uuid::new_v4().simple().to_string(),
-                name: ScreenNames::get(ScreenNames::CPU_GRAPH),
-                name_key: Some(ScreenNames::CPU_GRAPH.to_string()),
-                enabled: true,
-                duration_seconds: 6,
-                layout: LayoutTemplate::Sparkline,
-                show_icons: true,
-                show_dividers: true,
-                invert_colors: false,
-                slots: vec![WidgetSlotConfig {
-                    primary_metric: MetricType::CpuLoad,
-                    secondary_metric: MetricType::CpuTemp,
-                    custom_label: Some("CPU".to_string()),
-                    show_icon: true,
-                    sparkline_style: SparklineStyle::FilledArea,
-                    ..Default::default()
-                }],
-            },
-            ScreenConfig {
-                id: Uuid::new_v4().simple().to_string(),
-                name: ScreenNames::get(ScreenNames::CLOCK_DATE),
-                name_key: Some(ScreenNames::CLOCK_DATE.to_string()),
-                enabled: true,
-                duration_seconds: 4,
-                layout: LayoutTemplate::HeroSingle,
-                show_icons: false,
-                show_dividers: true,
-                invert_colors: false,
-                slots: vec![WidgetSlotConfig {
-                    primary_metric: MetricType::ClockTime,
-                    secondary_metric: MetricType::ClockDate,
-                    custom_label: Some(String::new()),
-                    show_icon: false,
-                    ..Default::default()
-                }],
-            },
-        ];
-        cfg
+                    }],
+                },
+            ],
+            ..Default::default()
+        }
     }
 
     pub fn create_peripherals_screen() -> ScreenConfig {

@@ -128,6 +128,7 @@ impl PixelCanvas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_sparkline(
         &mut self,
         x: i32,

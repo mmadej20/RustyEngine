@@ -46,7 +46,7 @@ pub fn parse_hidpp_battery_reply(feature_id: u16, payload: &[u8]) -> Option<Hidp
         FEAT_BATTERY_STATUS => {
             let pct = payload[4].min(100);
             let status = payload[6];
-            let charging = matches!(status, 1 | 2 | 3);
+            let charging = matches!(status, 1..=3);
             Some(HidppBatteryReply {
                 percent: pct,
                 charging,

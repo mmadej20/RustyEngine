@@ -292,6 +292,159 @@ mod win_impl {
         }
     }
 
+    const SCHEDULED_TASK_NAME: &str = "RustyEngine";
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    /// Returns true if the elevated `RustyEngine` Windows Scheduled Task exists.
+    pub fn is_elevated_startup_enabled() -> bool {
+        use std::os::windows::process::CommandExt;
+        Command::new("schtasks.exe")
+            .args(["/Query", "/TN", SCHEDULED_TASK_NAME])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Enables or disables elevated logon autostart via Windows Task Scheduler (`HighestAvailable`).
+    /// Uses an explicit Task XML so `ExecutionTimeLimit` is unlimited (`PT0S`) and laptop battery
+    /// power never blocks or terminates the background monitor.
+    pub fn set_elevated_startup_enabled(enabled: bool) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+
+        if enabled {
+            // Avoid double-launching alongside standard HKCU Run key
+            set_startup_enabled(false);
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let exe_xml = escape_xml(&exe.to_string_lossy());
+            let task_xml = format!(
+                r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Starts RustyEngine minimized with Administrator privileges (no UAC prompt) for full PawnIO hardware telemetry.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe_xml}</Command>
+      <Arguments>--minimized</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#
+            );
+
+            let xml_path = std::env::temp_dir().join("rusty-engine-task.xml");
+            let utf16_bytes: Vec<u8> = std::iter::once(0xFEFFu16)
+                .chain(task_xml.encode_utf16())
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            std::fs::write(&xml_path, utf16_bytes).map_err(|e| e.to_string())?;
+
+            let ok = if is_running_as_administrator() {
+                Command::new("schtasks.exe")
+                    .args([
+                        "/Create",
+                        "/TN",
+                        SCHEDULED_TASK_NAME,
+                        "/XML",
+                        &xml_path.to_string_lossy(),
+                        "/F",
+                    ])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            } else {
+                let args = format!(
+                    "/Create /TN \"{}\" /XML \"{}\" /F",
+                    SCHEDULED_TASK_NAME,
+                    xml_path.to_string_lossy()
+                );
+                run_elevated_helper("schtasks.exe", &args)
+            };
+
+            // Give UAC helper a moment to read the XML before removing it
+            if !is_running_as_administrator() {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            }
+            let _ = std::fs::remove_file(&xml_path);
+
+            if ok || is_elevated_startup_enabled() {
+                Ok(())
+            } else {
+                Err(
+                    "Failed to create elevated startup task (UAC declined or insufficient rights)."
+                        .to_string(),
+                )
+            }
+        } else {
+            let ok = if is_running_as_administrator() {
+                Command::new("schtasks.exe")
+                    .args(["/Delete", "/TN", SCHEDULED_TASK_NAME, "/F"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            } else {
+                let args = format!("/Delete /TN \"{}\" /F", SCHEDULED_TASK_NAME);
+                run_elevated_helper("schtasks.exe", &args)
+            };
+
+            if ok || !is_elevated_startup_enabled() {
+                Ok(())
+            } else {
+                Err("Failed to remove elevated startup task.".to_string())
+            }
+        }
+    }
+
+    fn run_elevated_helper(exe: &str, params: &str) -> bool {
+        let verb = to_wide("runas");
+        let file = to_wide(exe);
+        let args = to_wide(params);
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR(args.as_ptr()),
+                PCWSTR::null(),
+                windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            )
+        };
+        (res.0 as isize) > 32
+    }
+
+    fn escape_xml(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+
     pub fn run_pawnio_setup() -> PawnIoSetupResult {
         let Some(setup_path) = find_verified_pawnio_setup() else {
             return PawnIoSetupResult::NotInstalled;
@@ -347,6 +500,12 @@ mod win_impl {
         false
     }
     pub fn set_startup_enabled(_enabled: bool) {}
+    pub fn is_elevated_startup_enabled() -> bool {
+        false
+    }
+    pub fn set_elevated_startup_enabled(_enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
     pub fn run_pawnio_setup() -> PawnIoSetupResult {
         PawnIoSetupResult::NotInstalled
     }

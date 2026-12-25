@@ -614,6 +614,9 @@ pub struct AppConfig {
     pub minimize_to_tray_on_close: bool,
     #[serde(default)]
     pub start_with_windows: bool,
+    /// Uses Windows Task Scheduler (`ONLOGON`, `HighestAvailable`) to launch elevated without a UAC prompt.
+    #[serde(default)]
+    pub start_with_windows_elevated: bool,
     #[serde(default)]
     pub temperature_alert: TemperatureAlertConfig,
     #[serde(default)]
@@ -651,6 +654,7 @@ impl Default for AppConfig {
             start_minimized_to_tray: false,
             minimize_to_tray_on_close: true,
             start_with_windows: false,
+            start_with_windows_elevated: false,
             temperature_alert: TemperatureAlertConfig::default(),
             battery_alert: BatteryAlertConfig::default(),
             peripherals: PeripheralsConfig::default(),

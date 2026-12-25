@@ -193,6 +193,7 @@
   "Settings_Reset": "Przywróć domyślne",
   "Settings_StartMinimized": "Uruchamiaj zminimalizowany do zasobnika",
   "Settings_StartWithWindows": "Uruchamiaj automatycznie wraz z Windows",
+  "Settings_StartElevated": "Uruchamiaj z Windows jako Administrator (Harmonogram Zadań — bez UAC)",
   "Settings_TemperatureUnit": "Jednostka temperatury",
   "Settings_UnitsSection": "Jednostki i źródła danych",
   "Settings_UseGlobalDuration": "Użyj jednego wspólnego czasu dla wszystkich ekranów",

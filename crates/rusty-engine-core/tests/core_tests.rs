@@ -91,48 +91,50 @@ fn config_migrates_v2_csharp_json_to_v3_rusty_engine() {
 
 #[test]
 fn peripheral_metrics_format_battery_dpi_and_charging() {
-    let mut snap = HardwareSnapshot::default();
-    snap.peripherals = vec![
-        PeripheralState {
-            id: "incott:g23v2:522c".to_string(),
-            default_name: "Incott G23 V2 Pro".to_string(),
-            driver_id: "incott".to_string(),
-            kind: PeripheralKind::Mouse,
-            connection: ConnectionKind::Dongle24Ghz,
-            status: DeviceStatus::Asleep,
-            capabilities: PeripheralCapabilities::BATTERY
-                | PeripheralCapabilities::CHARGING
-                | PeripheralCapabilities::DPI,
-            battery: Some(BatteryState {
-                percent: Some(74),
-                raw_percent: Some(74),
-                is_charging: false,
-                is_full: false,
-                is_cached: true,
-                parts: Vec::new(),
-            }),
-            dpi: Some(MouseDpiState {
-                dpi_x: 1600,
-                dpi_y: None,
-                stage: Some(2),
-                polling_rate_hz: Some(8000),
-                changed_at_ms: 0,
-            }),
-            updated_at: Utc::now(),
-        },
-        PeripheralState {
-            id: "steelseries:nova5:2232".to_string(),
-            default_name: "Arctis Nova 5".to_string(),
-            driver_id: "steelseries".to_string(),
-            kind: PeripheralKind::Headset,
-            connection: ConnectionKind::Dongle24Ghz,
-            status: DeviceStatus::Charging,
-            capabilities: PeripheralCapabilities::BATTERY | PeripheralCapabilities::CHARGING,
-            battery: Some(BatteryState::live(86, true)),
-            dpi: None,
-            updated_at: Utc::now(),
-        },
-    ];
+    let snap = HardwareSnapshot {
+        peripherals: vec![
+            PeripheralState {
+                id: "incott:g23v2:522c".to_string(),
+                default_name: "Incott G23 V2 Pro".to_string(),
+                driver_id: "incott".to_string(),
+                kind: PeripheralKind::Mouse,
+                connection: ConnectionKind::Dongle24Ghz,
+                status: DeviceStatus::Asleep,
+                capabilities: PeripheralCapabilities::BATTERY
+                    | PeripheralCapabilities::CHARGING
+                    | PeripheralCapabilities::DPI,
+                battery: Some(BatteryState {
+                    percent: Some(74),
+                    raw_percent: Some(74),
+                    is_charging: false,
+                    is_full: false,
+                    is_cached: true,
+                    parts: Vec::new(),
+                }),
+                dpi: Some(MouseDpiState {
+                    dpi_x: 1600,
+                    dpi_y: None,
+                    stage: Some(2),
+                    polling_rate_hz: Some(8000),
+                    changed_at_ms: 0,
+                }),
+                updated_at: Utc::now(),
+            },
+            PeripheralState {
+                id: "steelseries:nova5:2232".to_string(),
+                default_name: "Arctis Nova 5".to_string(),
+                driver_id: "steelseries".to_string(),
+                kind: PeripheralKind::Headset,
+                connection: ConnectionKind::Dongle24Ghz,
+                status: DeviceStatus::Charging,
+                capabilities: PeripheralCapabilities::BATTERY | PeripheralCapabilities::CHARGING,
+                battery: Some(BatteryState::live(86, true)),
+                dpi: None,
+                updated_at: Utc::now(),
+            },
+        ],
+        ..Default::default()
+    };
 
     let cfg = ConfigPresets::create_default();
     let mouse_bat = MetricFormatter::resolve(&snap, MetricType::MouseBattery, &cfg, None, 0, false);
@@ -147,9 +149,11 @@ fn peripheral_metrics_format_battery_dpi_and_charging() {
 
 #[test]
 fn blackwell_hotspot_lock_255c_is_filtered_out() {
-    let mut snap = HardwareSnapshot::default();
-    snap.gpu_temp_c = Some(62.0);
-    snap.gpu_hot_spot_temp_c = Some(255.0);
+    let snap = HardwareSnapshot {
+        gpu_temp_c: Some(62.0),
+        gpu_hot_spot_temp_c: Some(255.0),
+        ..Default::default()
+    };
     let cfg = ConfigPresets::create_default();
 
     let core = MetricFormatter::resolve(&snap, MetricType::GpuTemp, &cfg, None, 0, false);
@@ -167,14 +171,16 @@ fn oled_renderer_draws_all_six_layouts_and_alert_screen() {
         history.add_sample("CpuLoad", v);
     }
 
-    let mut snap = HardwareSnapshot::default();
-    snap.cpu_load_percent = Some(42.0);
-    snap.cpu_temp_c = Some(61.0);
-    snap.gpu_load_percent = Some(77.0);
-    snap.gpu_temp_c = Some(68.0);
-    snap.ram_percent = Some(54.0);
-    snap.ram_used_gb = Some(17.2);
-    snap.ram_available_gb = Some(14.8);
+    let snap = HardwareSnapshot {
+        cpu_load_percent: Some(42.0),
+        cpu_temp_c: Some(61.0),
+        gpu_load_percent: Some(77.0),
+        gpu_temp_c: Some(68.0),
+        ram_percent: Some(54.0),
+        ram_used_gb: Some(17.2),
+        ram_available_gb: Some(14.8),
+        ..Default::default()
+    };
 
     let cfg = ConfigPresets::create_default();
     let spec = OledDeviceSpec::from_profile(OledDeviceProfile::ApexPro_128x40);
@@ -283,8 +289,10 @@ impl GameSenseClientApi for MockGameSense {
 
 #[test]
 fn scheduler_rotates_screens_and_respects_pause() {
-    let mut snap = HardwareSnapshot::default();
-    snap.cpu_load_percent = Some(30.0);
+    let snap = HardwareSnapshot {
+        cpu_load_percent: Some(30.0),
+        ..Default::default()
+    };
     let frames = Arc::new(Mutex::new(Vec::new()));
     let cfg = ConfigPresets::create_default();
     let scheduler = ScreenSchedulerService::new(

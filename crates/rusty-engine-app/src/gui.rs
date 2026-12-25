@@ -1002,10 +1002,42 @@ impl RustyEditorApp {
 
         ui.separator();
         if ui
-            .checkbox(&mut cfg.start_with_windows, "Start with Windows")
+            .checkbox(
+                &mut cfg.start_with_windows,
+                "Start with Windows (Standard user)",
+            )
             .changed()
         {
+            if cfg.start_with_windows && cfg.start_with_windows_elevated {
+                let _ = windows_sys::set_elevated_startup_enabled(false);
+                cfg.start_with_windows_elevated = false;
+            }
             windows_sys::set_startup_enabled(cfg.start_with_windows);
+            *dirty = true;
+        }
+        if ui
+            .checkbox(
+                &mut cfg.start_with_windows_elevated,
+                Localizer::get("Settings_StartElevated"),
+            )
+            .changed()
+        {
+            match windows_sys::set_elevated_startup_enabled(cfg.start_with_windows_elevated) {
+                Ok(()) => {
+                    if cfg.start_with_windows_elevated {
+                        cfg.start_with_windows = false;
+                    }
+                    self.status_toast = Some(if cfg.start_with_windows_elevated {
+                        "Elevated Task Scheduler autostart enabled".to_string()
+                    } else {
+                        "Elevated autostart removed".to_string()
+                    });
+                }
+                Err(err) => {
+                    cfg.start_with_windows_elevated = windows_sys::is_elevated_startup_enabled();
+                    self.status_toast = Some(err);
+                }
+            }
             *dirty = true;
         }
         *dirty |= ui

@@ -31,10 +31,10 @@ fn create_fallback_tray_icon() -> Icon {
         for x in 0..size {
             let idx = (y * size + x) * 4;
             let border = x < 2 || x >= size - 2 || y < 4 || y >= size - 4;
-            let bar = (y >= 17 && y < 24 && x >= 6 && x < 10)
-                || (y >= 12 && y < 24 && x >= 12 && x < 16)
-                || (y >= 15 && y < 24 && x >= 18 && x < 22)
-                || (y >= 9 && y < 24 && x >= 24 && x < 27);
+            let bar = ((17..24).contains(&y) && (6..10).contains(&x))
+                || ((12..24).contains(&y) && (12..16).contains(&x))
+                || ((15..24).contains(&y) && (18..22).contains(&x))
+                || ((9..24).contains(&y) && (24..27).contains(&x));
             let px = if border {
                 [255, 90, 31, 255]
             } else if bar {
@@ -52,6 +52,27 @@ fn create_fallback_tray_icon() -> Icon {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("--install-elevated-task"))
+    {
+        if let Err(err) = windows_sys::set_elevated_startup_enabled(true) {
+            eprintln!("RustyEngine: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("--remove-elevated-task"))
+    {
+        if let Err(err) = windows_sys::set_elevated_startup_enabled(false) {
+            eprintln!("RustyEngine: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let start_minimized_arg = args.iter().any(|a| a.eq_ignore_ascii_case("--minimized"));
     let is_elevated = windows_sys::is_running_as_administrator();
 
@@ -63,6 +84,7 @@ fn main() {
     let mut initial_config = config_service.load();
     Localizer::set_language_opt(initial_config.language.as_deref());
     initial_config.start_with_windows = windows_sys::is_startup_enabled();
+    initial_config.start_with_windows_elevated = windows_sys::is_elevated_startup_enabled();
 
     let start_minimized = start_minimized_arg || initial_config.start_minimized_to_tray;
 

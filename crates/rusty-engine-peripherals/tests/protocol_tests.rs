@@ -234,9 +234,11 @@ fn incott_sleep_retains_cached_battery_and_dpi_never_shows_zero() {
     let _ = std::fs::remove_file(&tmp_cache);
 
     let manager = PeripheralManager::with_transport(transport, tmp_cache.clone());
-    let mut cfg = PeripheralsConfig::default();
-    cfg.enable_bluetooth = false;
-    cfg.enable_controllers = false;
+    let cfg = PeripheralsConfig {
+        enable_bluetooth: false,
+        enable_controllers: false,
+        ..Default::default()
+    };
 
     // Poll 1: Awake
     let list1 = manager.poll_once(&cfg, true);

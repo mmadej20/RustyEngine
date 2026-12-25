@@ -201,7 +201,7 @@ impl PillRenderer {
                 label.push(' ');
             }
             if seg.is_charging {
-                label.push_str("+");
+                label.push('+');
             }
             label.push_str(&seg.battery_text);
             if let Some(dpi) = &seg.dpi_text {
@@ -347,19 +347,19 @@ impl PillRenderer {
                 if pill_cfg.orientation == PillOrientation::Horizontal {
                     cursor_x += seg_w + seg_gap;
                     if idx + 1 < segments.len() {
-                        let div_x = cursor_x - seg_gap / 2.0;
-                        let mut div_paint = Paint::default();
+                        let div_x = (cursor_x - seg_gap / 2.0).round();
+                        let div_y = pad_y.round();
+                        let div_h = (height as f32 - div_y * 2.0).max(4.0).round();
+                        let mut div_paint = Paint {
+                            anti_alias: false,
+                            ..Default::default()
+                        };
                         div_paint.set_color(if dark {
                             Color::from_rgba8(255, 255, 255, 40)
                         } else {
                             Color::from_rgba8(0, 0, 0, 35)
                         });
-                        if let Some(rect) = tiny_skia::Rect::from_xywh(
-                            div_x,
-                            pad_y,
-                            1.0,
-                            (height as f32 - pad_y * 2.0).max(4.0),
-                        ) {
+                        if let Some(rect) = tiny_skia::Rect::from_xywh(div_x, div_y, 1.0, div_h) {
                             pixmap.fill_rect(rect, &div_paint, Transform::identity(), None);
                         }
                     }
@@ -373,8 +373,7 @@ impl PillRenderer {
         let raw = pixmap.data();
         let mut bgra_premul = Vec::with_capacity(raw.len());
         let mut rgba = Vec::with_capacity(raw.len());
-        for px in raw.chunks_exact(4) {
-            let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
+        for &[r, g, b, a] in raw.as_chunks::<4>().0 {
             bgra_premul.extend_from_slice(&[b, g, r, a]);
             if a == 0 {
                 rgba.extend_from_slice(&[0, 0, 0, 0]);

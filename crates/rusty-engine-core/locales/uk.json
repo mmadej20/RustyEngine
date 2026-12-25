@@ -193,6 +193,7 @@
   "Settings_Reset": "Скинути налаштування",
   "Settings_StartMinimized": "Запускати згорнутою в трей",
   "Settings_StartWithWindows": "Запускати автоматично разом із Windows",
+  "Settings_StartElevated": "Запускати з Windows як Адміністратор (Планувальник завдань — без UAC)",
   "Settings_TemperatureUnit": "Одиниця температури",
   "Settings_UnitsSection": "Одиниці та джерела даних",
   "Settings_UseGlobalDuration": "Однаковий час для всіх екранів",

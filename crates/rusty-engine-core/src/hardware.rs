@@ -307,7 +307,7 @@ impl MetricFormatter {
 
     fn format_peripheral_battery(
         device: Option<&PeripheralState>,
-        compact: bool,
+        _compact: bool,
     ) -> FormattedMetric {
         let Some(dev) = device else {
             return FormattedMetric::missing();
@@ -320,13 +320,7 @@ impl MetricFormatter {
         match dev.effective_battery_percent() {
             Some(pct) => {
                 let p = f64::from(pct.min(100));
-                let suffix = if dev.is_charging() {
-                    "+"
-                } else if dev.status == DeviceStatus::Asleep && !compact {
-                    ""
-                } else {
-                    ""
-                };
+                let suffix = if dev.is_charging() { "+" } else { "" };
                 FormattedMetric::new(format!("{pct}%{suffix}"), Some(p), Some(p))
             }
             None => FormattedMetric::missing(),
