@@ -168,11 +168,11 @@ pub fn read_cpu_avg_frequency_mhz() -> Option<f32> {
     use windows::Win32::System::Power::{
         CallNtPowerInformation, PROCESSOR_POWER_INFORMATION, ProcessorInformation,
     };
+    use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 
-    let logical_cpus = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 256);
+    let mut sys_info = SYSTEM_INFO::default();
+    unsafe { GetSystemInfo(&mut sys_info) };
+    let logical_cpus = (sys_info.dwNumberOfProcessors as usize).clamp(1, 256);
     let mut infos = vec![PROCESSOR_POWER_INFORMATION::default(); logical_cpus];
     let out_bytes = (infos.len() * std::mem::size_of::<PROCESSOR_POWER_INFORMATION>()) as u32;
     let status = unsafe {

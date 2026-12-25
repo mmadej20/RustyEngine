@@ -392,9 +392,6 @@ mod win_pill {
                         if cur_rev == last_rendered_rev && !flash_expired {
                             continue;
                         }
-                        if flash_expired {
-                            dpi_flash_deadline = None;
-                        }
 
                         // Never block the message pump on shared state: retry via 15ms MsgWait instead of sleeping.
                         let cfg_snap = match config.try_lock() {
@@ -413,6 +410,9 @@ mod win_pill {
                                 continue;
                             }
                         };
+                        if flash_expired {
+                            dpi_flash_deadline = None;
+                        }
 
                         if let Ok(mut guard) = DRAG_STATE.lock()
                             && let Some(st) = guard.as_mut()

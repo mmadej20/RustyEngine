@@ -375,9 +375,13 @@ fn config_handles_explicit_json_nulls_and_backs_up_corrupt_files() {
     let bak_path = dir.join("config.json.corrupt.bak");
     assert!(bak_path.exists());
 
-    // 3. Atomic save leaves no leftover .tmp file
+    // 3. Atomic save leaves no leftover .tmp* file
     svc.save(&recovered).unwrap();
-    assert!(!dir.join("config.json.tmp").exists());
+    let has_tmp = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains(".tmp"));
+    assert!(!has_tmp, "leftover temporary file after atomic save");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -244,8 +244,8 @@ fn main() {
                 if let Ok(mut c) = cfg.lock() {
                     c.pill_widget.lock_position = !c.pill_widget.lock_position;
                     let snap = c.clone();
-                    drop(c);
                     rev.fetch_add(1, Ordering::AcqRel);
+                    drop(c);
                     sched.update_config(snap);
                     queue_save();
                     dirty.fetch_add(1, Ordering::Relaxed);
@@ -255,8 +255,8 @@ fn main() {
                 if let Ok(mut c) = cfg.lock() {
                     c.pill_widget.click_through = !c.pill_widget.click_through;
                     let snap = c.clone();
-                    drop(c);
                     rev.fetch_add(1, Ordering::AcqRel);
+                    drop(c);
                     sched.update_config(snap);
                     queue_save();
                     dirty.fetch_add(1, Ordering::Relaxed);
@@ -266,8 +266,8 @@ fn main() {
                 if let Ok(mut c) = cfg.lock() {
                     c.pill_widget.enabled = false;
                     let snap = c.clone();
-                    drop(c);
                     rev.fetch_add(1, Ordering::AcqRel);
+                    drop(c);
                     sched.update_config(snap);
                     queue_save();
                     dirty.fetch_add(1, Ordering::Relaxed);
@@ -278,8 +278,8 @@ fn main() {
                     c.pill_widget.pos_x = Some(x);
                     c.pill_widget.pos_y = Some(y);
                     let snap = c.clone();
-                    drop(c);
                     rev.fetch_add(1, Ordering::AcqRel);
+                    drop(c);
                     sched.update_config(snap);
                     queue_save();
                     dirty.fetch_add(1, Ordering::Relaxed);
@@ -556,8 +556,8 @@ fn main() {
                 if let Ok(mut c) = config.lock() {
                     c.pill_widget.enabled = !c.pill_widget.enabled;
                     let snap = c.clone();
-                    drop(c);
                     config_rev.fetch_add(1, Ordering::AcqRel);
+                    drop(c);
                     scheduler.update_config(snap);
                     request_config_save();
                     pill_dirty.fetch_add(1, Ordering::Relaxed);
@@ -566,8 +566,8 @@ fn main() {
                 if let Ok(mut c) = config.lock() {
                     c.pill_widget.lock_position = !c.pill_widget.lock_position;
                     let snap = c.clone();
-                    drop(c);
                     config_rev.fetch_add(1, Ordering::AcqRel);
+                    drop(c);
                     scheduler.update_config(snap);
                     request_config_save();
                     pill_dirty.fetch_add(1, Ordering::Relaxed);
@@ -576,8 +576,8 @@ fn main() {
                 if let Ok(mut c) = config.lock() {
                     c.pill_widget.click_through = !c.pill_widget.click_through;
                     let snap = c.clone();
-                    drop(c);
                     config_rev.fetch_add(1, Ordering::AcqRel);
+                    drop(c);
                     scheduler.update_config(snap);
                     request_config_save();
                     pill_dirty.fetch_add(1, Ordering::Relaxed);
