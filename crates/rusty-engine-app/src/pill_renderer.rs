@@ -6,7 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use rusty_engine_core::models::{
-    PeripheralsConfig, PillOrientation, PillTheme, PillWidgetConfig, PixelIconType,
+    BatteryAlertConfig, PeripheralsConfig, PillOrientation, PillTheme, PillWidgetConfig,
+    PixelIconType,
 };
 use rusty_engine_core::peripherals::{DeviceStatus, PeripheralKind, PeripheralState};
 use rusty_engine_core::rendering::{PixelCanvas, PixelFont5x7, PixelIcons};
@@ -61,7 +62,7 @@ impl PillRenderer {
         peripherals: &[PeripheralState],
         pill_cfg: &PillWidgetConfig,
         periph_cfg: &PeripheralsConfig,
-        low_battery_threshold: u8,
+        battery_alert: &BatteryAlertConfig,
     ) -> Vec<PillSegment> {
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -104,7 +105,9 @@ impl PillRenderer {
                 let pct = p.effective_battery_percent();
                 let is_charging = p.is_charging();
                 let is_asleep = p.status == DeviceStatus::Asleep;
-                let is_low = pct.is_some_and(|v| v <= low_battery_threshold && !is_charging);
+                let threshold = battery_alert.threshold_for(&p.id);
+                let is_low =
+                    battery_alert.enabled && pct.is_some_and(|v| v <= threshold && !is_charging);
 
                 let battery_text = if let Some(bat) = &p.battery
                     && bat.parts.len() >= 2
@@ -148,10 +151,15 @@ impl PillRenderer {
                     periph_cfg
                         .device_aliases
                         .get(&p.id)
+                        .filter(|s| !s.trim().is_empty())
                         .cloned()
                         .or_else(|| Some(p.kind.short_label().to_string()))
                 } else {
-                    periph_cfg.device_aliases.get(&p.id).cloned()
+                    periph_cfg
+                        .device_aliases
+                        .get(&p.id)
+                        .filter(|s| !s.trim().is_empty())
+                        .cloned()
                 };
 
                 PillSegment {
@@ -174,11 +182,10 @@ impl PillRenderer {
         peripherals: &[PeripheralState],
         pill_cfg: &PillWidgetConfig,
         periph_cfg: &PeripheralsConfig,
-        low_battery_threshold: u8,
+        battery_alert: &BatteryAlertConfig,
         dpi_scale: f32,
     ) -> RenderedPill {
-        let segments =
-            Self::build_segments(peripherals, pill_cfg, periph_cfg, low_battery_threshold);
+        let segments = Self::build_segments(peripherals, pill_cfg, periph_cfg, battery_alert);
         let scale = (pill_cfg.scale * dpi_scale).clamp(0.75, 3.0);
         let font_px = 13.5 * scale;
         let pad_x = (12.0 * scale).round();
@@ -187,7 +194,11 @@ impl PillRenderer {
         let gap = (6.0 * scale).round();
         let seg_gap = (12.0 * scale).round();
 
-        let dark = pill_cfg.theme != PillTheme::Light;
+        let dark = match pill_cfg.theme {
+            PillTheme::DarkSteel => true,
+            PillTheme::Light => false,
+            PillTheme::AutoWindows => !crate::windows_sys::is_windows_light_theme(),
+        };
         let alpha_u8 = (pill_cfg.opacity.clamp(0.35, 1.0) * 255.0).round() as u8;
 
         // Compute segment widths
@@ -633,7 +644,8 @@ mod tests {
         let renderer = PillRenderer::new();
         let pill_cfg = PillWidgetConfig::default();
         let periph_cfg = PeripheralsConfig::default();
-        let rendered = renderer.render(&peripherals, &pill_cfg, &periph_cfg, 15, 1.0);
+        let bat_alert = BatteryAlertConfig::default();
+        let rendered = renderer.render(&peripherals, &pill_cfg, &periph_cfg, &bat_alert, 1.0);
 
         assert_eq!(rendered.segments.len(), 3);
         assert_eq!(rendered.segments[0].battery_text, "74%");

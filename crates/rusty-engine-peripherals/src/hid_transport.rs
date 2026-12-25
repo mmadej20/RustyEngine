@@ -191,16 +191,16 @@ mod win32_hid {
                         Some(&mut required),
                         None,
                     );
-                    if required == 0 {
+                    let min_detail_size = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+                    if (required as usize) < min_detail_size {
                         continue;
                     }
 
-                    let mut detail_buf = vec![0u8; required as usize];
+                    let mut detail_buf = vec![0u32; (required as usize).div_ceil(4)];
                     let detail_ptr = detail_buf
                         .as_mut_ptr()
                         .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
-                    (*detail_ptr).cbSize =
-                        std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+                    (*detail_ptr).cbSize = min_detail_size as u32;
 
                     if SetupDiGetDeviceInterfaceDetailW(
                         dev_info,
@@ -215,9 +215,12 @@ mod win32_hid {
                         continue;
                     }
 
+                    let path_offset =
+                        std::mem::offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+                    let max_u16s = (required as usize).saturating_sub(path_offset) / 2;
                     let path_ptr = std::ptr::addr_of!((*detail_ptr).DevicePath) as *const u16;
                     let mut len = 0usize;
-                    while *path_ptr.add(len) != 0 {
+                    while len < max_u16s && *path_ptr.add(len) != 0 {
                         len += 1;
                     }
                     let path = OsString::from_wide(std::slice::from_raw_parts(path_ptr, len))
@@ -339,14 +342,11 @@ mod win32_hid {
                     ..Default::default()
                 };
                 let mut written = 0u32;
-                let res = WriteFile(
-                    self.handle,
-                    Some(data),
-                    Some(&mut written),
-                    Some(&mut overlapped),
-                );
+                let res = WriteFile(self.handle, Some(data), None, Some(&mut overlapped));
                 let out = match res {
-                    Ok(()) => Ok(written as usize),
+                    Ok(()) => GetOverlappedResult(self.handle, &overlapped, &mut written, false)
+                        .map(|()| written as usize)
+                        .map_err(|e| HidError::Io(e.to_string())),
                     Err(_) if GetLastError() == ERROR_IO_PENDING => {
                         match WaitForSingleObject(event, 500) {
                             WAIT_OBJECT_0 => {
@@ -356,9 +356,26 @@ mod win32_hid {
                             }
                             WAIT_TIMEOUT => {
                                 let _ = CancelIoEx(self.handle, Some(&overlapped));
+                                let mut ignored = 0u32;
+                                let _ = GetOverlappedResult(
+                                    self.handle,
+                                    &overlapped,
+                                    &mut ignored,
+                                    true,
+                                );
                                 Err(HidError::Timeout)
                             }
-                            _ => Err(HidError::Io("wait failed".to_string())),
+                            _ => {
+                                let _ = CancelIoEx(self.handle, Some(&overlapped));
+                                let mut ignored = 0u32;
+                                let _ = GetOverlappedResult(
+                                    self.handle,
+                                    &overlapped,
+                                    &mut ignored,
+                                    true,
+                                );
+                                Err(HidError::Io("wait failed".to_string()))
+                            }
                         }
                     }
                     Err(e) => Err(HidError::Io(e.to_string())),
@@ -377,14 +394,11 @@ mod win32_hid {
                     ..Default::default()
                 };
                 let mut read = 0u32;
-                let res = ReadFile(
-                    self.handle,
-                    Some(buf),
-                    Some(&mut read),
-                    Some(&mut overlapped),
-                );
+                let res = ReadFile(self.handle, Some(buf), None, Some(&mut overlapped));
                 let out = match res {
-                    Ok(()) => Ok(read as usize),
+                    Ok(()) => GetOverlappedResult(self.handle, &overlapped, &mut read, false)
+                        .map(|()| read as usize)
+                        .map_err(|e| HidError::Io(e.to_string())),
                     Err(_) if GetLastError() == ERROR_IO_PENDING => {
                         let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
                         match WaitForSingleObject(event, ms) {
@@ -404,7 +418,17 @@ mod win32_hid {
                                 );
                                 Err(HidError::Timeout)
                             }
-                            _ => Err(HidError::Io("wait failed".to_string())),
+                            _ => {
+                                let _ = CancelIoEx(self.handle, Some(&overlapped));
+                                let mut ignored = 0u32;
+                                let _ = GetOverlappedResult(
+                                    self.handle,
+                                    &overlapped,
+                                    &mut ignored,
+                                    true,
+                                );
+                                Err(HidError::Io("wait failed".to_string()))
+                            }
                         }
                     }
                     Err(e) => Err(HidError::Io(e.to_string())),

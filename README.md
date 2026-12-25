@@ -6,16 +6,16 @@ A lightweight, **100% native Rust** Windows desktop application (formerly `Steel
 
 - **Ultra-Low Memory Footprint (~5–13 MB RAM idle in System Tray)**
   - Pure native Rust daemon with no .NET Runtime, no Electron, and no WebView2.
-  - On-demand **`egui`** settings & layout editor: closing the window destroys the GPU/GUI context and trims the working set (`K32EmptyWorkingSet`).
+  - On-demand **`egui`** settings & layout editor launched as a short-lived child process (`--editor`): closing to tray exits the GUI process completely, returning 100% of OpenGL/GUI RAM to Windows immediately.
 - **Floating Pill Widget (`Win32 Layered Window` + `tiny-skia`)**
-  - Event-driven software-rendered rounded capsule (~0.5 MB RAM, 0% CPU/GPU while idle).
+  - Event-driven software-rendered rounded capsule (~0.5 MB RAM, ~0% CPU/GPU while idle).
   - Uses `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` so it never appears in `Alt+Tab` and never steals focus from fullscreen or borderless games.
   - Displays live **mouse battery + live DPI** (with brief accent highlight on DPI changes), **headset battery**, **wireless keyboards** (including split BLE/ZMK keyboards), and **game controllers** — dynamically scaling from 1 to N connected devices.
-  - Supports drag-and-snap to screen edges, position lock, click-through mode, opacity, UI scale, horizontal/vertical orientation, and custom short device aliases.
+  - Supports multi-monitor drag-and-snap to screen edges, position lock, click-through mode, opacity, UI scale, horizontal/vertical orientation, Dark / Light / Auto (Windows) themes, and custom short device aliases.
 - **Wireless Peripheral Battery & DPI Engine (`rusty-engine-peripherals`)**
   - **Priority Devices**:
     - **SteelSeries Arctis Nova 5 / 5X** (`1038:2232` / `2253`, plus full Arctis / Nova / Aerox / Apex family) — safe read-only coexistence with SteelSeries GG.
-    - **Incott G23 V2 Pro** (2.4 GHz 1K/2K/8K dongle `093A:522C` and USB cable `093A:622C`) — live battery, charging status, **live PAW3950/PAW3395 DPI**, and polling rate read directly over Windows HID (no vendor software or external DLL required), with optional Li-ion discharge calibration and a **persistent RAM + disk sleep cache** (never flashes `0%` or `??%` when the mouse enters sleep mode).
+    - **Incott G23 V2 Pro** (2.4 GHz 1K/2K/8K dongle `093A:522C` and USB cable `093A:622C`) — persistent HID input listener for live battery, charging status, **live PAW3950/PAW3395 DPI**, and polling rate directly over Windows HID (no vendor software or external DLL required), with optional Li-ion discharge calibration and a **persistent RAM + disk sleep cache** (never flashes `0%` or `??%` when the mouse enters sleep mode).
   - **Universal Native Windows Protocols (Tier 0)**:
     - **Bluetooth Classic / PnP** (strictly filtered to currently connected devices) and **Bluetooth LE GATT Battery Service (`0x180F` / `0x2A19`)** for wireless headphones, TWS earbuds, Bluetooth mice, Bluetooth/BLE keyboards (Keychron, NuPhy, Logitech MX, Apple Magic Keyboard, ZMK split keyboards), and controllers.
     - **Game Controllers**: Xbox Wireless (XInput + Bluetooth), Sony DualSense / DualSense Edge / DualShock 4, Nintendo Switch Pro / Joy-Con.
@@ -24,7 +24,7 @@ A lightweight, **100% native Rust** Windows desktop application (formerly `Steel
   - See [docs/SUPPORTED_DEVICES.md](docs/SUPPORTED_DEVICES.md) for the full compatibility catalog.
 - **PC Hardware Telemetry (`rusty-engine-telemetry`)**
   - **NVIDIA GPUs (including RTX 50-series / Blackwell such as RTX 5060 Ti 16GB)** via dynamic `nvml.dll` loading (no admin privileges required, automatic Blackwell `255°C` HotSpot lock filter, automatic discrete GPU priority over integrated Radeon/Intel GPUs).
-  - **AMD Ryzen (including Ryzen 5 9600X Zen 5 / Family `1Ah`) & Intel CPUs** via the official signed **PawnIO** driver (zero WinRing0, zero Windows Defender false positives) with optional **HWiNFO64 Shared Memory** fallback.
+  - **AMD Ryzen CPUs (including Ryzen 5 9600X Zen 5 / Family `1Ah`)** via the official signed **PawnIO** driver + bundled official `AMDFamily17.bin` module (zero WinRing0, zero Windows Defender false positives), plus bounds-checked **HWiNFO64 Shared Memory** support for Intel CPUs, motherboards, and SuperIO fans.
   - Native Windows user-mode NVMe/SATA drive temperatures, CPU utilization, RAM usage, network throughput (with virtual interface filtering), and laptop battery telemetry.
 - **SteelSeries OLED Engine (`RUSTY_ENGINE`)**
   - 6 crisp 1-bit bitmap layouts (`Two Lines`, `Three Lines`, `2×2 Grid`, `Progress Bars`, `Sparkline`, `Hero / Clock`), 1:1 live preview, OLED Pixel Shift anti-burn-in, temperature alerts, and dedicated peripheral battery / mouse DPI metrics & 7×7 pixel icons.

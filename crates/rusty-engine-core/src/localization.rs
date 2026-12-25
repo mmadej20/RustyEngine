@@ -50,6 +50,21 @@ impl AppLanguage {
     }
 
     pub fn system_default() -> Self {
+        #[cfg(windows)]
+        {
+            unsafe extern "system" {
+                fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
+            }
+            let mut buf = [0u16; 85];
+            // SAFETY: buf is a valid writable UTF-16 buffer of length 85 (LOCALE_NAME_MAX_LENGTH).
+            let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+            if len > 1 {
+                let s = String::from_utf16_lossy(&buf[..(len as usize).saturating_sub(1)]);
+                if let Some(lang) = Self::parse_opt(Some(&s)) {
+                    return lang;
+                }
+            }
+        }
         for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(val) = std::env::var(var)
                 && let Some(lang) = Self::parse_opt(Some(&val))

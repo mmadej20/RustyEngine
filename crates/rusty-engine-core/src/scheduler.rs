@@ -80,6 +80,10 @@ impl<P: SnapshotProvider, G: GameSenseClientApi> ScreenSchedulerService<P, G> {
         &self.gamesense
     }
 
+    pub fn provider(&self) -> &P {
+        &self.provider
+    }
+
     pub fn update_config(&self, config: AppConfig) {
         if let Ok(mut s) = self.state.lock() {
             s.config = config;
@@ -267,7 +271,12 @@ impl<P: SnapshotProvider, G: GameSenseClientApi> ScreenSchedulerService<P, G> {
                 kind: AlertKind::Test,
             }
         } else {
-            snapshot.evaluate_temperature_alert(&cfg.temperature_alert)
+            let temp_alert = snapshot.evaluate_temperature_alert(&cfg.temperature_alert);
+            if temp_alert.is_active {
+                temp_alert
+            } else {
+                snapshot.evaluate_battery_alert(&cfg.battery_alert)
+            }
         };
 
         let fallback_screen = ScreenConfig {

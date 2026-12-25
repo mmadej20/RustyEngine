@@ -25,12 +25,15 @@ $cleanVer = $Version.TrimStart('v')
 
 $pawnIoVersion = '2.2.0'
 $pawnIoSha256 = '1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032'
+$pawnIoModulesVersion = '0.2.12'
+$pawnIoModulesSha256 = '09698897CE19B92F1043A2E322CFCF0B1FE823E0B576971B178A65244FB0AF9D'
 
 Write-Host "Building RustyEngine ($Version) in Release mode..."
 cargo build --release --manifest-path (Join-Path $root 'Cargo.toml') --bin RustyEngine --bin rusty-engine-probe
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
 
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
 New-Item -ItemType Directory -Force $stage | Out-Null
 New-Item -ItemType Directory -Force $dist | Out-Null
 
@@ -52,12 +55,34 @@ if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $pawnIoSha256) {
     throw "Unexpected SHA-256 of $setup"
 }
 Copy-Item $setup $stage
+
+# Official signed PawnIO.Modules (AMDFamily17.bin for Ryzen Family 17h-1Ah including Zen 5 9600X)
+$modCache = Join-Path $publish "cache/pawnio-modules-$pawnIoModulesVersion"
+$modZip = Join-Path $modCache "release_0_2_12.zip"
+if (-not (Test-Path $modZip)) {
+    New-Item -ItemType Directory -Force $modCache | Out-Null
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Invoke-WebRequest "https://github.com/namazso/PawnIO.Modules/releases/download/$pawnIoModulesVersion/release_0_2_12.zip" -OutFile $modZip -UseBasicParsing
+}
+if ((Get-FileHash $modZip -Algorithm SHA256).Hash -ne $pawnIoModulesSha256) {
+    throw "Unexpected SHA-256 of $modZip"
+}
+$modExtract = Join-Path $modCache 'extracted'
+if (Test-Path $modExtract) { Remove-Item $modExtract -Recurse -Force }
+Expand-Archive -Path $modZip -DestinationPath $modExtract -Force
+$pawnioStage = Join-Path $stage 'pawnio'
+New-Item -ItemType Directory -Force $pawnioStage | Out-Null
+Copy-Item (Join-Path $modExtract 'AMDFamily17.bin') (Join-Path $pawnioStage 'AMDFamily17.bin')
+Copy-Item (Join-Path $modExtract 'COPYING') (Join-Path $pawnioStage 'COPYING.txt')
+
 @"
 PawnIO_setup.exe is the official, unmodified setup of the PawnIO driver $pawnIoVersion,
 Copyright (C) namazso, https://pawnio.eu/
 It is a separate program with its own terms. Driver source code (GPL-2.0-or-later):
 https://github.com/namazso/PawnIO
-The driver is optional: it is needed only for CPU temperature, CPU power and motherboard sensors.
+pawnio\AMDFamily17.bin is the official signed module from PawnIO.Modules $pawnIoModulesVersion
+(LGPL-2.1-or-later, https://github.com/namazso/PawnIO.Modules).
+The driver is optional: it is needed only for AMD Ryzen CPU temperature and package power sensors.
 "@ | Out-File (Join-Path $stage 'PawnIO-NOTICE.txt') -Encoding ascii
 
 # 1. Portable ZIP

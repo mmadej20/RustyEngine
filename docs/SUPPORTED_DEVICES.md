@@ -54,10 +54,10 @@ These devices receive first-class support, dedicated protocol testing, live DPI 
 | **Corsair** (`0x1B1C`) | Bragi / SLIPSTREAM HID | Dark Core, Harpoon, Nightsabre, Virtuoso, HS80, K70/K65 Wireless | Battery %, Charging |
 | **HyperX** (`0x0951`, `0x03F0`) | HyperX Wireless HID | Cloud II Wireless, Cloud III Wireless, Cloud Alpha Wireless, Pulsefire Haste Wireless | Battery %, Charging |
 | **ASUS ROG** (`0x0B05`) | ROG Omni / Wireless HID | Harpe Ace, Keris, Gladius III, Chakram, Azoth, Falchion, Delta S Wireless | Battery %, Charging |
-| **CompX OEM** (`0x25A7`, `0x3710`, `0x1EA7`, etc.) | CompX 2.4 GHz HID | Pulsar (X2/Xlite), Lamzu (Atlantis/Thorn/Maya), WLMouse (Beast X), Scyrox, Glorious, Endgame Gear, MCHOSE / AULA wireless keyboards | Battery %, Charging |
-| **Rongyuan OEM** (`0x1915`, `0x3554`, etc.) | Rongyuan 2.4 GHz HID | Attack Shark, AJAZZ, Akko / MonsGeek, Darmoshark, VGN / VXE | Battery %, Charging |
-| **Xenta OEM** | Passive Input Report Broadcast | Various 2.4 GHz budget wireless mice & headsets | Battery % (passive listener) |
-| **SONiX** (`0x0C45`, `0x320F`) | SONiX Wireless Keyboard HID | Keychron 2.4 GHz, Royal Kludge, Epomaker, Redragon wireless keyboards | Battery %, Charging |
+| **CompX OEM** (`0x25A7`, `0x3710`, `0x3554`) | CompX 2.4 GHz HID | Pulsar (X2/Xlite), Lamzu (Atlantis/Thorn/Maya), WLMouse (Beast X), Scyrox, Glorious, Endgame Gear, MCHOSE / AULA wireless keyboards | Battery %, Charging |
+| **Rongyuan OEM** (`0x3151`) | Rongyuan 2.4 GHz HID | Attack Shark, AJAZZ, Akko / MonsGeek, Darmoshark, VGN / VXE | Battery %, Charging |
+| **Xenta OEM** (`0x1D57`) | Passive Input Report Broadcast | Various 2.4 GHz budget wireless mice & headsets | Battery % (passive listener) |
+| **SONiX** (`0x0C45`) | SONiX Wireless Keyboard HID | Keychron 2.4 GHz, Royal Kludge, Epomaker, Redragon wireless keyboards | Battery %, Charging |
 
 ---
 

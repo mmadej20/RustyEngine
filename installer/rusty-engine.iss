@@ -88,8 +88,18 @@ Source: "{#StageDir}\RustyEngine.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\rusty-engine-probe.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\PawnIO_setup.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: FileExists(ExpandConstant('{#StageDir}\PawnIO_setup.exe'))
-Source: "{#StageDir}\PawnIO-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion; Check: FileExists(ExpandConstant('{#StageDir}\PawnIO-NOTICE.txt'))
+#if FileExists(StageDir + "\PawnIO_setup.exe")
+Source: "{#StageDir}\PawnIO_setup.exe"; DestDir: "{app}"; Flags: ignoreversion
+#endif
+#if FileExists(StageDir + "\PawnIO-NOTICE.txt")
+Source: "{#StageDir}\PawnIO-NOTICE.txt"; DestDir: "{app}"; Flags: ignoreversion
+#endif
+#if FileExists(StageDir + "\pawnio\AMDFamily17.bin")
+Source: "{#StageDir}\pawnio\AMDFamily17.bin"; DestDir: "{app}\pawnio"; Flags: ignoreversion
+#endif
+#if FileExists(StageDir + "\pawnio\COPYING.txt")
+Source: "{#StageDir}\pawnio\COPYING.txt"; DestDir: "{app}\pawnio"; Flags: ignoreversion
+#endif
 
 [Icons]
 Name: "{group}\RustyEngine"; Filename: "{app}\RustyEngine.exe"

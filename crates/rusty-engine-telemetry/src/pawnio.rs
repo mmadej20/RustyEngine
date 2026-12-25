@@ -1,7 +1,7 @@
 //! Native Rust interface for the signed Windows **PawnIO** driver (`https://pawnio.eu/`).
 //! Supports AMD Family 17h–1Ah (including Ryzen 5 9600X Zen 5 / Granite Ridge `0x1A44`)
-//! via SMN thermal register `0x00059800` (`THM_TCON_CUR_TMP`) and AMD RAPL MSRs (`0xC0010299`/`0xC001029B`),
-//! as well as Intel MSR temperature/RAPL.
+//! via SMN thermal register `0x00059800` (`THM_TCON_CUR_TMP`) and AMD RAPL MSRs (`0xC0010299`/`0xC001029B`).
+//! Intel CPUs are supported via HWiNFO64 Shared Memory (`hwinfo_shm.rs`) when enabled.
 
 #[derive(Debug, Clone, Default)]
 pub struct PawnIoCpuReading {
@@ -74,10 +74,13 @@ pub fn is_pawnio_installed() -> bool {
 mod win_impl {
     use super::*;
     use libloading::Library;
-    use std::ffi::{c_char, c_int, c_ulong, c_void};
+    use std::ffi::{c_char, c_int, c_void};
     use std::path::PathBuf;
     use std::time::Instant;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
     use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
     use windows::core::PCWSTR;
 
@@ -110,16 +113,23 @@ mod win_impl {
     unsafe impl Send for PawnIoClient {}
 
     impl PawnIoClient {
-        /// Attempts to open `PawnIOLib.dll` and load the signed `AMDFamily17.bin` module
-        /// (from `<exe_dir>/pawnio/` or PawnIO install directory) for Ryzen 5 9600X (Family 1Ah) telemetry.
+        /// Attempts to open `PawnIOLib.dll` from trusted absolute install locations and load
+        /// the signed `AMDFamily17.bin` module for AMD Ryzen Family 17h–1Ah (including 9600X) telemetry.
         pub fn try_open_amd() -> Option<Self> {
-            let dll_candidates = [
-                "PawnIOLib.dll".to_string(),
-                r"C:\Program Files\PawnIO\PawnIOLib.dll".to_string(),
-            ];
+            // Avoid relative DLL search-order hijacking in elevated processes: use absolute paths only.
+            let mut dll_candidates = Vec::new();
+            if let Some(install_dir) = read_pawnio_install_location() {
+                dll_candidates.push(install_dir.join("PawnIOLib.dll"));
+            }
+            dll_candidates.push(PathBuf::from(r"C:\Program Files\PawnIO\PawnIOLib.dll"));
+
             let lib = dll_candidates
-                .iter()
+                .into_iter()
+                .filter(|p| p.is_file())
                 .find_map(|p| unsafe { Library::new(p).ok() })?;
+
+            // Locate signed AMDFamily17.bin before opening the kernel handle so early exit cannot leak it.
+            let mod_bytes = find_module_bytes("AMDFamily17.bin")?;
 
             let mut handle: PawnIoHandle = std::ptr::null_mut();
             let opened = unsafe {
@@ -131,33 +141,30 @@ mod win_impl {
                 return None;
             }
 
-            // Locate signed AMDFamily17.bin module next to exe or in Program Files\PawnIO\modules
-            let mod_bytes = find_module_bytes("AMDFamily17.bin")?;
+            // Construct client immediately so Drop always calls pawnio_close(handle) on any error path.
+            let mut client = Self {
+                lib,
+                handle,
+                pci_mutex: None,
+                energy_unit_j: None,
+                last_energy_raw: None,
+            };
+
             let loaded = unsafe {
-                lib.get::<FnLoad>(b"pawnio_load\0")
+                client
+                    .lib
+                    .get::<FnLoad>(b"pawnio_load\0")
                     .ok()
-                    .is_some_and(|f| f(handle, mod_bytes.as_ptr(), mod_bytes.len()) >= 0)
+                    .is_some_and(|f| f(client.handle, mod_bytes.as_ptr(), mod_bytes.len()) >= 0)
             };
             if !loaded {
-                unsafe {
-                    if let Ok(close) = lib.get::<FnClose>(b"pawnio_close\0") {
-                        let _ = close(handle);
-                    }
-                }
                 return None;
             }
 
             // Global PCI mutex shared with HWiNFO64 / LibreHardwareMonitor for safe SMN access
             let mutex_name: Vec<u16> = "Global\\Access_PCI\0".encode_utf16().collect();
-            let pci_mutex = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())).ok() };
-
-            let mut client = Self {
-                lib,
-                handle,
-                pci_mutex,
-                energy_unit_j: None,
-                last_energy_raw: None,
-            };
+            client.pci_mutex =
+                unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())).ok() };
 
             if let Some(unit_msr) = client.read_msr(MSR_AMD_PWR_UNIT) {
                 client.energy_unit_j = Some(decode_amd_rapl_energy_unit(unit_msr));
@@ -193,21 +200,19 @@ mod win_impl {
         }
 
         fn read_smn(&self, offset: u64) -> Option<u32> {
-            let locked = if let Some(m) = self.pci_mutex {
-                let w = unsafe { WaitForSingleObject(m, 50) };
-                w == WAIT_OBJECT_0 || w == WAIT_ABANDONED
-            } else {
-                false
-            };
+            // Never perform concurrent PCI 0xCF8/0xCFC SMN transactions without holding Global\Access_PCI.
+            let mutex = self.pci_mutex?;
+            let w = unsafe { WaitForSingleObject(mutex, 50) };
+            if w != WAIT_OBJECT_0 && w != WAIT_ABANDONED {
+                return None;
+            }
 
             let val = self
                 .execute(b"ioctl_read_smn\0", &[offset])
                 .map(|v| v as u32);
 
-            if locked && let Some(m) = self.pci_mutex {
-                unsafe {
-                    let _ = ReleaseMutex(m);
-                }
+            unsafe {
+                let _ = ReleaseMutex(mutex);
             }
             val
         }
@@ -248,7 +253,9 @@ mod win_impl {
     impl Drop for PawnIoClient {
         fn drop(&mut self) {
             unsafe {
-                if let Ok(close) = self.lib.get::<FnClose>(b"pawnio_close\0") {
+                if !self.handle.is_null()
+                    && let Ok(close) = self.lib.get::<FnClose>(b"pawnio_close\0")
+                {
                     let _ = close(self.handle);
                 }
                 if let Some(m) = self.pci_mutex {
@@ -256,6 +263,49 @@ mod win_impl {
                 }
             }
         }
+    }
+
+    fn read_pawnio_install_location() -> Option<PathBuf> {
+        let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PawnIO\0"
+            .encode_utf16()
+            .collect();
+        let val_name: Vec<u16> = "InstallLocation\0".encode_utf16().collect();
+        let mut hkey = HKEY::default();
+        unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+            .ok()
+            .ok()?;
+            let mut kind = windows::Win32::System::Registry::REG_VALUE_TYPE::default();
+            let mut buf = [0u16; 260];
+            let mut byte_len = (buf.len() * 2) as u32;
+            let res = RegQueryValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut byte_len),
+            );
+            let _ = RegCloseKey(hkey);
+            if res.is_ok() && kind == REG_SZ && byte_len >= 2 {
+                let wide_len = (byte_len as usize / 2).min(buf.len());
+                let end = buf[..wide_len]
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(wide_len);
+                let s = String::from_utf16_lossy(&buf[..end]);
+                if !s.trim().is_empty() {
+                    return Some(PathBuf::from(s.trim()));
+                }
+            }
+        }
+        None
     }
 
     fn find_module_bytes(file_name: &str) -> Option<Vec<u8>> {
@@ -266,12 +316,13 @@ mod win_impl {
             paths.push(dir.join("pawnio").join(file_name));
             paths.push(dir.join(file_name));
         }
+        if let Some(install_dir) = read_pawnio_install_location() {
+            paths.push(install_dir.join("modules").join(file_name));
+            paths.push(install_dir.join(file_name));
+        }
         paths.push(PathBuf::from(r"C:\Program Files\PawnIO\modules").join(file_name));
         paths.into_iter().find_map(|p| std::fs::read(p).ok())
     }
-
-    #[allow(dead_code)]
-    const _UNUSED: c_ulong = 0;
 }
 
 #[cfg(windows)]

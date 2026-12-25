@@ -38,7 +38,7 @@ pub enum IncottStatusLayout {
     Legacy,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IncottDeviceInfo {
     pub model_name: &'static str,
     pub receiver_kind: IncottReceiverKind,
@@ -104,9 +104,6 @@ pub fn parse_device_info_reply(reply: &[u8]) -> Option<IncottDeviceInfo> {
 /// Converts Incott PAW3950 / PAW3395 hardware DPI register value into real UI DPI.
 /// PixArt PAW3395/PAW3950 step encoding: 50 DPI steps up to 30 000 (PAW3950: 50 DPI up to 30k, 100 DPI above).
 pub fn decode_incott_hw_dpi(hw_value: u16, sensor: IncottSensor) -> Option<u32> {
-    if hw_value == 0 {
-        return None;
-    }
     let max_dpi = match sensor {
         IncottSensor::Paw3950 => 45_000,
         IncottSensor::Paw3395 => 32_000,
@@ -293,20 +290,51 @@ fn firmware_percent_to_adc(target: u8) -> u16 {
         .unwrap_or(422 + (u16::from(target) * 168) / 100)
 }
 
+/// Per-session persistent state for Incott mice:
+/// - Keeps open `0xFF05` HID handles across polling intervals so Windows `hidclass.sys` queues
+///   100% of passive Input Report `0x09` packets (8K battery & live DPI changes) between polls.
+/// - Caches one-shot `0x09 0x8F` device info per path (avoiding repeated control transfers on 8K dongles).
+/// - Tracks status layout and last DPI independently per device ID.
+#[derive(Default)]
+pub struct IncottSessionState {
+    handles: std::collections::HashMap<String, Box<dyn crate::hid_transport::HidHandle>>,
+    device_info: std::collections::HashMap<String, IncottDeviceInfo>,
+    settled_layouts: std::collections::HashMap<String, IncottStatusLayout>,
+    last_dpi: std::collections::HashMap<String, u32>,
+}
+
 /// Polls Incott mice over USB HID (read-only).
-/// On 8K receivers, relies on passive Input Report 0x09 frames rather than stale 0x89 replies.
-/// Never emits 0% when mouse is asleep — signals DeviceStatus::Asleep so cache retains last known %.
+/// On 8K receivers, keeps the HID handle open so queued passive Input Report `0x09` frames
+/// (battery + live DPI) are drained reliably without dropping events between polls.
+/// Never emits 0% when mouse is asleep — signals `DeviceStatus::Asleep` so cache retains last known %.
 pub fn poll_incott_devices(
     transport: &dyn HidTransport,
     devices: &[HidDeviceInfo],
     use_li_ion_curve: bool,
-    settled_layout: &mut IncottStatusLayout,
-    last_dpi: &mut Option<u32>,
+    session: &mut IncottSessionState,
 ) -> Vec<PeripheralState> {
     let mut out = Vec::new();
 
+    // Prune stale persistent handles for devices that were unplugged.
+    let active_paths: std::collections::HashSet<&str> =
+        devices.iter().map(|d| d.path.as_str()).collect();
+    session
+        .handles
+        .retain(|p, _| active_paths.contains(p.as_str()));
+    session
+        .device_info
+        .retain(|p, _| active_paths.contains(p.as_str()));
+
+    let mut cable_reported_live = false;
+
     for pid in [PID_USB_CABLE, PID_WIRELESS_DONGLE] {
         let is_cable = pid == PID_USB_CABLE;
+        // If USB cable already reported a live mouse reading, skip the companion 2.4 GHz dongle
+        // so charging on cable while the dongle stays plugged in never emits a duplicate mouse.
+        if !is_cable && cable_reported_live {
+            continue;
+        }
+
         // Try matching collections in reverse order (on USB cable, first FF05 collection may reject SET_FEATURE).
         let mut candidates: Vec<&HidDeviceInfo> = devices
             .iter()
@@ -315,38 +343,87 @@ pub fn poll_incott_devices(
         candidates.reverse();
 
         for dev in candidates {
-            let Ok(mut handle) = transport.open(&dev.path, true) else {
+            if !session.handles.contains_key(&dev.path) {
+                let Ok(opened) = transport.open(&dev.path, true) else {
+                    continue;
+                };
+                session.handles.insert(dev.path.clone(), opened);
+            }
+
+            let Some(handle) = session.handles.get_mut(&dev.path) else {
                 continue;
             };
 
-            let mut dev_info = IncottDeviceInfo {
-                model_name: "Incott G23 V2 Pro",
-                receiver_kind: IncottReceiverKind::Unknown,
-                sensor: IncottSensor::Paw3950,
+            // 1. Read device info (0x09 0x8F) once per connected HID path (never spam 8K dongles).
+            let dev_info = if let Some(cached) = session.device_info.get(&dev.path).copied() {
+                cached
+            } else {
+                let mut parsed_info = IncottDeviceInfo {
+                    model_name: "Incott G23 V2 Pro",
+                    receiver_kind: IncottReceiverKind::Unknown,
+                    sensor: IncottSensor::Paw3950,
+                };
+                let feat_len = if dev.feature_report_len >= 9 {
+                    dev.feature_report_len
+                } else {
+                    9
+                };
+                let mut req_info = vec![0u8; feat_len];
+                req_info[0] = REPORT_ID;
+                req_info[1] = 0x8F;
+                if handle.send_feature_report(&req_info).is_ok() {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let mut reply = vec![0u8; feat_len];
+                    if handle.get_feature_report(REPORT_ID, &mut reply).is_ok()
+                        && let Some(parsed) = parse_device_info_reply(&reply)
+                    {
+                        parsed_info = parsed;
+                    }
+                }
+                session.device_info.insert(dev.path.clone(), parsed_info);
+                parsed_info
             };
 
-            // 1. Read device info (0x09 0x8F)
-            let mut req_info = vec![0u8; dev.feature_report_len.max(9)];
-            req_info[0] = REPORT_ID;
-            req_info[1] = 0x8F;
-            if handle.send_feature_report(&req_info).is_ok() {
-                std::thread::sleep(Duration::from_millis(25));
-                let mut reply = vec![0u8; dev.feature_report_len.max(9)];
-                if handle.get_feature_report(REPORT_ID, &mut reply).is_ok()
-                    && let Some(parsed) = parse_device_info_reply(&reply)
-                {
-                    dev_info = parsed;
+            let stable_id = format!("incott:{:04x}", pid);
+            let settled_layout = session
+                .settled_layouts
+                .entry(stable_id.clone())
+                .or_insert(IncottStatusLayout::Unknown);
+
+            // 2. Drain any queued pushed Input Report 0x09 frames (carries live battery + live DPI on 8K!).
+            let mut push_reading: Option<IncottParsedStatus> = None;
+            let in_len = if dev.input_report_len >= 9 {
+                dev.input_report_len
+            } else {
+                9
+            };
+            let mut in_buf = vec![0u8; in_len];
+            let mut io_broken = false;
+            for attempt in 0..8 {
+                let wait = if attempt == 0 {
+                    Duration::from_millis(45)
+                } else {
+                    Duration::from_millis(8)
+                };
+                match handle.read_input(&mut in_buf, wait) {
+                    Ok(n) if n > 0 => {
+                        if let Some(parsed) =
+                            parse_input_status_report(&in_buf[..n], settled_layout, dev_info.sensor)
+                        {
+                            push_reading = Some(parsed);
+                        }
+                    }
+                    Ok(_) | Err(crate::hid_transport::HidError::Timeout) => break,
+                    Err(_) => {
+                        io_broken = true;
+                        break;
+                    }
                 }
             }
 
-            // 2. Listen briefly for a pushed Input Report 0x09 (carries live battery + live DPI on 8K!).
-            let mut push_reading: Option<IncottParsedStatus> = None;
-            let mut in_buf = vec![0u8; dev.input_report_len.max(9)];
-            if let Ok(n) = handle.read_input(&mut in_buf, Duration::from_millis(80))
-                && let Some(parsed) =
-                    parse_input_status_report(&in_buf[..n], settled_layout, dev_info.sensor)
-            {
-                push_reading = Some(parsed);
+            if io_broken {
+                session.handles.remove(&dev.path);
+                continue;
             }
 
             // 3. On cable or non-8K dongle, fall back to Feature Report 0x09 0x89 if no push arrived.
@@ -354,13 +431,18 @@ pub fn poll_incott_devices(
             if push_reading.is_none()
                 && (is_cable || dev_info.receiver_kind != IncottReceiverKind::EightK)
             {
-                let mut req_bat = vec![0u8; dev.feature_report_len.max(9)];
+                let feat_len = if dev.feature_report_len >= 9 {
+                    dev.feature_report_len
+                } else {
+                    9
+                };
+                let mut req_bat = vec![0u8; feat_len];
                 req_bat[0] = REPORT_ID;
                 req_bat[1] = 0x89;
                 if handle.send_feature_report(&req_bat).is_ok() {
-                    let mut reply = vec![0u8; dev.feature_report_len.max(9)];
+                    let mut reply = vec![0u8; feat_len];
                     for _ in 0..4 {
-                        std::thread::sleep(Duration::from_millis(35));
+                        std::thread::sleep(Duration::from_millis(30));
                         if handle.get_feature_report(REPORT_ID, &mut reply).is_err() {
                             break;
                         }
@@ -377,7 +459,6 @@ pub fn poll_incott_devices(
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
 
-            let stable_id = format!("incott:{:04x}", pid);
             let connection = if is_cable {
                 ConnectionKind::UsbCable
             } else {
@@ -401,9 +482,10 @@ pub fn poll_incott_devices(
                     DeviceStatus::Online
                 };
 
+                let last_dpi = session.last_dpi.get(&stable_id).copied();
                 let dpi_state = push.dpi_x.map(|dx| {
-                    let changed_at_ms = if *last_dpi != Some(dx) {
-                        *last_dpi = Some(dx);
+                    let changed_at_ms = if last_dpi != Some(dx) {
+                        session.last_dpi.insert(stable_id.clone(), dx);
                         now_ms
                     } else {
                         0
@@ -416,6 +498,10 @@ pub fn poll_incott_devices(
                         changed_at_ms,
                     }
                 });
+
+                if is_cable {
+                    cable_reported_live = true;
+                }
 
                 PeripheralState {
                     id: stable_id,
@@ -470,6 +556,9 @@ pub fn poll_incott_devices(
                     } else {
                         DeviceStatus::Online
                     };
+                    if is_cable {
+                        cable_reported_live = true;
+                    }
                     PeripheralState {
                         id: stable_id,
                         default_name: dev_info.model_name.to_string(),

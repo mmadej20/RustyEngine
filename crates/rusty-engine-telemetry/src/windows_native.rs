@@ -59,15 +59,18 @@ pub fn read_primary_drive_temp_c() -> Option<f32> {
             QueryType: PropertyStandardQuery,
             AdditionalParameters: [0],
         };
-        let mut out_buf = [0u8; 512];
+        #[repr(C, align(8))]
+        struct AlignedBuf([u8; 512]);
+
+        let mut out_buf = AlignedBuf([0u8; 512]);
         let mut returned = 0u32;
         let ok = DeviceIoControl(
             handle,
             IOCTL_STORAGE_QUERY_PROPERTY,
             Some((&query as *const STORAGE_PROPERTY_QUERY).cast()),
             std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-            Some(out_buf.as_mut_ptr().cast()),
-            out_buf.len() as u32,
+            Some(out_buf.0.as_mut_ptr().cast()),
+            out_buf.0.len() as u32,
             Some(&mut returned),
             None,
         )
@@ -78,8 +81,12 @@ pub fn read_primary_drive_temp_c() -> Option<f32> {
             return None;
         }
         let desc = &*(out_buf
+            .0
             .as_ptr()
             .cast::<STORAGE_TEMPERATURE_DATA_DESCRIPTOR>());
+        if desc.InfoCount == 0 {
+            return None;
+        }
         let temp = desc.TemperatureInfo[0].Temperature;
         if (1..120).contains(&temp) {
             Some(f32::from(temp))

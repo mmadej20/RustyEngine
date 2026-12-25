@@ -39,6 +39,7 @@ fn main() {
     }
 
     if args.iter().any(|a| a == "--sensors") {
+        let as_json = args.iter().any(|a| a == "--json");
         let periph = Arc::new(Mutex::new(manager.poll_once(&cfg, true)));
         let telemetry = TelemetryService::new(periph);
         let app_cfg = ConfigPresets::create_default();
@@ -46,6 +47,37 @@ fn main() {
         let _ = telemetry.capture(&app_cfg);
         std::thread::sleep(Duration::from_millis(500));
         let snap = telemetry.capture(&app_cfg);
+
+        if as_json {
+            let out = serde_json::json!({
+                "pawnioInstalled": TelemetryService::is_pawnio_installed(),
+                "cpuLoadPercent": snap.cpu_load_percent,
+                "cpuTempC": snap.cpu_temp_c,
+                "cpuClockMhz": snap.cpu_clock_mhz,
+                "cpuPowerWatts": snap.cpu_power_watts,
+                "gpuName": snap.gpu_name,
+                "gpuLoadPercent": snap.gpu_load_percent,
+                "gpuTempC": snap.gpu_temp_c,
+                "gpuVramUsedMb": snap.gpu_vram_used_mb,
+                "gpuVramTotalMb": snap.gpu_vram_total_mb,
+                "gpuVramPercent": snap.gpu_vram_percent,
+                "gpuPowerWatts": snap.gpu_power_watts,
+                "gpuFanPercent": snap.gpu_fan_percent,
+                "ramPercent": snap.ram_percent,
+                "ramUsedGb": snap.ram_used_gb,
+                "ramTotalGb": snap.ram_total_gb(),
+                "storageDrive": snap.active_storage_drive,
+                "storageTempC": snap.storage_temp_c,
+                "storageFreePercent": snap.storage_free_percent,
+                "sensorCount": snap.all_sensors.len(),
+                "sensors": snap.all_sensors,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".to_string())
+            );
+            return;
+        }
 
         println!("=== RustyEngine Telemetry Snapshot ===");
         println!(

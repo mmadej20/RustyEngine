@@ -124,7 +124,12 @@ pub fn poll_hid_controllers(
 
         if let Some((percent, charging)) = parsed {
             seen.push(key);
-            let is_bt = matches!(buf.first().copied(), Some(0x31 | 0x11 | 0x30));
+            let path_lower = dev.path.to_ascii_lowercase();
+            let is_bt = if is_switch {
+                path_lower.contains("bth") || path_lower.contains("00001124")
+            } else {
+                matches!(buf.first().copied(), Some(0x31 | 0x11)) || path_lower.contains("bth")
+            };
             let status = if charging {
                 DeviceStatus::Charging
             } else if percent == 100 {

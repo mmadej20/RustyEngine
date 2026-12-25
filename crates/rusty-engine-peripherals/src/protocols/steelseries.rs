@@ -206,8 +206,11 @@ pub fn parse_nova5_status_frame(data: &[u8]) -> Option<SteelSeriesBatteryReading
     // Windows HID ReadFile may prepend report ID 0x00 at index 0.
     let slice = if data[0] == 0x00 && data.len() >= 17 && data[1] == 0xB0 {
         &data[1..]
-    } else {
+    } else if data[0] == 0xB0 {
         data
+    } else {
+        // Ignore unrelated async input reports (e.g., volume/EQ/mute from SteelSeries GG).
+        return None;
     };
 
     const HEADSET_OFFLINE: u8 = 0x02;
@@ -235,8 +238,10 @@ pub fn parse_nova7_status_frame(data: &[u8]) -> Option<SteelSeriesBatteryReading
     }
     let slice = if data[0] == 0x00 && data.len() >= 9 && data[1] == 0xB0 {
         &data[1..]
-    } else {
+    } else if data[0] == 0xB0 {
         data
+    } else {
+        return None;
     };
     let status = slice[3];
     if status == 0x00 {
@@ -252,7 +257,39 @@ pub fn parse_nova7_status_frame(data: &[u8]) -> Option<SteelSeriesBatteryReading
     Some(SteelSeriesBatteryReading::Available { percent, charging })
 }
 
-/// Polls all connected SteelSeries wireless devices (Arctis Nova 5/5X, Nova 7, Aerox, Apex Pro TKL Wireless).
+/// Decodes Arctis Nova Pro Wireless Base Station status frame (Report ID `0x06`, command `0xB0`).
+/// Byte 15 carries headset battery level (0..=8 steps or 0..=100%); 0 with offline flag indicates disconnected.
+pub fn parse_nova_pro_status_frame(data: &[u8]) -> Option<SteelSeriesBatteryReading> {
+    if data.len() < 16 {
+        return None;
+    }
+    let slice = if data[0] == 0x06 && data[1] == 0xB0 {
+        &data[1..]
+    } else if data[0] == 0xB0 {
+        data
+    } else {
+        return None;
+    };
+    if slice.len() < 16 {
+        return None;
+    }
+    let raw = slice[15];
+    let connected = slice[1] != 0x00;
+    if !connected && raw == 0 {
+        return Some(SteelSeriesBatteryReading::Offline);
+    }
+    let percent = if raw <= 8 {
+        ((u16::from(raw) * 100) / 8).min(100) as u8
+    } else {
+        raw.min(100)
+    };
+    Some(SteelSeriesBatteryReading::Available {
+        percent,
+        charging: false,
+    })
+}
+
+/// Polls all connected SteelSeries wireless devices (Arctis Nova 5/5X, Nova 7, Nova Pro, Aerox, Apex Pro TKL Wireless).
 pub fn poll_steelseries_devices(
     transport: &dyn HidTransport,
     devices: &[HidDeviceInfo],
@@ -284,10 +321,13 @@ pub fn poll_steelseries_devices(
 
         let reading = match spec.protocol {
             SteelSeriesProtocol::Nova5 => {
-                query_nova_status(handle.as_mut(), dev, parse_nova5_status_frame)
+                query_nova_status(handle.as_mut(), dev, 0x00, parse_nova5_status_frame)
             }
-            SteelSeriesProtocol::Nova7 | SteelSeriesProtocol::NovaPro => {
-                query_nova_status(handle.as_mut(), dev, parse_nova7_status_frame)
+            SteelSeriesProtocol::Nova7 => {
+                query_nova_status(handle.as_mut(), dev, 0x00, parse_nova7_status_frame)
+            }
+            SteelSeriesProtocol::NovaPro => {
+                query_nova_status(handle.as_mut(), dev, 0x06, parse_nova_pro_status_frame)
             }
             SteelSeriesProtocol::ArctisLegacy => query_arctis_legacy(handle.as_mut(), dev),
             SteelSeriesProtocol::WirelessMouse | SteelSeriesProtocol::WirelessKeyboard => {
@@ -333,18 +373,29 @@ pub fn poll_steelseries_devices(
     results
 }
 
+fn exact_report_len(reported: usize, fallback: usize, min_len: usize) -> Option<usize> {
+    if reported == 0 {
+        Some(fallback)
+    } else if reported < min_len {
+        None
+    } else {
+        Some(reported)
+    }
+}
+
 fn query_nova_status(
     handle: &mut dyn crate::hid_transport::HidHandle,
     dev: &HidDeviceInfo,
+    report_id: u8,
     parser: fn(&[u8]) -> Option<SteelSeriesBatteryReading>,
 ) -> Option<SteelSeriesBatteryReading> {
-    let out_len = dev.output_report_len.max(65);
+    let out_len = exact_report_len(dev.output_report_len, 65, 2)?;
     let mut cmd = vec![0u8; out_len];
-    cmd[0] = 0x00;
+    cmd[0] = report_id;
     cmd[1] = 0xB0;
     handle.write_output(&cmd).ok()?;
 
-    let in_len = dev.input_report_len.max(128);
+    let in_len = exact_report_len(dev.input_report_len, 128, 16)?;
     let mut buf = vec![0u8; in_len];
     // Read up to 4 frames to skip unrelated async reports when SteelSeries GG is running.
     for _ in 0..4 {
@@ -365,12 +416,14 @@ fn query_arctis_legacy(
     handle: &mut dyn crate::hid_transport::HidHandle,
     dev: &HidDeviceInfo,
 ) -> Option<SteelSeriesBatteryReading> {
-    let mut cmd = vec![0u8; dev.output_report_len.max(32)];
+    let out_len = exact_report_len(dev.output_report_len, 32, 2)?;
+    let mut cmd = vec![0u8; out_len];
     cmd[0] = 0x06;
     cmd[1] = 0x18;
     handle.write_output(&cmd).ok()?;
 
-    let mut buf = vec![0u8; dev.input_report_len.max(32)];
+    let in_len = exact_report_len(dev.input_report_len, 32, 4)?;
+    let mut buf = vec![0u8; in_len];
     let n = handle
         .read_input(&mut buf, Duration::from_millis(250))
         .ok()?;

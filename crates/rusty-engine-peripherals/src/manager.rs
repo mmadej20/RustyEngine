@@ -18,8 +18,7 @@ use crate::protocols::{
 pub struct PeripheralManager {
     transport: Arc<dyn HidTransport>,
     cache: Mutex<PeripheralCache>,
-    incott_layout: Mutex<incott::IncottStatusLayout>,
-    incott_last_dpi: Mutex<Option<u32>>,
+    incott_session: Mutex<incott::IncottSessionState>,
     last_slow_poll: Mutex<Option<Instant>>,
     last_bt_poll: Mutex<Option<Instant>>,
     latest_bt: Mutex<Vec<PeripheralState>>,
@@ -38,8 +37,7 @@ impl PeripheralManager {
         Self {
             transport,
             cache: Mutex::new(PeripheralCache::load(cache_path)),
-            incott_layout: Mutex::new(incott::IncottStatusLayout::Unknown),
-            incott_last_dpi: Mutex::new(None),
+            incott_session: Mutex::new(incott::IncottSessionState::default()),
             last_slow_poll: Mutex::new(None),
             last_bt_poll: Mutex::new(None),
             latest_bt: Mutex::new(Vec::new()),
@@ -85,19 +83,17 @@ impl PeripheralManager {
                 .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(45));
 
         if cfg.enable_hid_24ghz {
-            // 1. Incott G23 V2 Pro (priority mouse: battery + live DPI + anti-sleep cache)
+            // 1. Incott G23 V2 Pro (priority mouse: persistent 8K handle, live DPI + anti-sleep cache)
             {
-                let mut layout = self.incott_layout.lock().unwrap_or_else(|e| e.into_inner());
-                let mut last_dpi = self
-                    .incott_last_dpi
+                let mut session = self
+                    .incott_session
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 for dev in incott::poll_incott_devices(
                     self.transport.as_ref(),
                     &hid_devices,
                     cfg.incott_li_ion_curve,
-                    &mut layout,
-                    &mut last_dpi,
+                    &mut session,
                 ) {
                     claimed_vid_pids.push((incott::VENDOR_PIXART, incott::PID_WIRELESS_DONGLE));
                     claimed_vid_pids.push((incott::VENDOR_PIXART, incott::PID_USB_CABLE));
@@ -127,12 +123,16 @@ impl PeripheralManager {
             }
 
             // 4. Razer HID (mice w/ DPI, keyboards, headsets)
+            let mut slow_snapshot = Vec::new();
             for dev in razer::poll_razer_devices(self.transport.as_ref(), &hid_devices, allow_slow)
             {
                 if let Some(pid_hex) = dev.id.split(':').nth(1)
                     && let Ok(pid) = u16::from_str_radix(pid_hex, 16)
                 {
                     claimed_vid_pids.push((razer::VENDOR_RAZER, pid));
+                    if allow_slow && razer::is_razer_rate_limited_headset(pid) {
+                        slow_snapshot.push(dev.clone());
+                    }
                 }
                 by_id.insert(dev.id.clone(), dev);
             }
@@ -143,12 +143,16 @@ impl PeripheralManager {
                 &hid_devices,
                 allow_slow,
             );
+            for dev in &oem_list {
+                claim_id_vid_pid(&dev.id, &mut claimed_vid_pids);
+            }
             if allow_slow {
+                slow_snapshot.extend(oem_list.clone());
                 if let Ok(mut guard) = self.last_slow_poll.lock() {
                     *guard = Some(now);
                 }
                 if let Ok(mut guard) = self.latest_slow.lock() {
-                    *guard = oem_list.clone();
+                    *guard = slow_snapshot;
                 }
             }
             for dev in oem_list {
@@ -156,6 +160,13 @@ impl PeripheralManager {
             }
             if !allow_slow && let Ok(guard) = self.latest_slow.lock() {
                 for dev in guard.iter() {
+                    claim_id_vid_pid(&dev.id, &mut claimed_vid_pids);
+                    if dev.id.starts_with("razer:")
+                        && let Some(pid_hex) = dev.id.split(':').nth(1)
+                        && let Ok(pid) = u16::from_str_radix(pid_hex, 16)
+                    {
+                        claimed_vid_pids.push((razer::VENDOR_RAZER, pid));
+                    }
                     by_id.entry(dev.id.clone()).or_insert_with(|| dev.clone());
                 }
             }
@@ -164,6 +175,7 @@ impl PeripheralManager {
         // 6. Game Controllers (Sony DualSense/DS4, Nintendo Switch, XInput Xbox)
         if cfg.enable_controllers {
             for dev in controllers::poll_hid_controllers(self.transport.as_ref(), &hid_devices) {
+                claim_id_vid_pid(&dev.id, &mut claimed_vid_pids);
                 by_id.insert(dev.id.clone(), dev);
             }
             for dev in controllers::poll_xinput_controllers() {
@@ -299,5 +311,18 @@ impl PeripheralManager {
 
     pub fn enumerate_raw_hid(&self) -> Vec<HidDeviceInfo> {
         self.transport.enumerate()
+    }
+}
+
+fn claim_id_vid_pid(id: &str, claimed: &mut Vec<(u16, u16)>) {
+    let mut parts = id.split(':');
+    let _prefix = parts.next();
+    if let (Some(vid_hex), Some(pid_hex)) = (parts.next(), parts.next())
+        && let (Ok(vid), Ok(pid)) = (
+            u16::from_str_radix(vid_hex, 16),
+            u16::from_str_radix(pid_hex, 16),
+        )
+    {
+        claimed.push((vid, pid));
     }
 }

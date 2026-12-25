@@ -1,9 +1,10 @@
-//! Windows system helpers: SingleInstanceGuard, Registry Autostart, UAC elevation,
-//! PawnIO SHA-256 verified setup launcher, and working-set RAM trimming.
+//! Windows system helpers: SingleInstanceGuard (with user-accessible DACL), Registry Autostart,
+//! Elevated Task Scheduler Autostart (XML + ShellExecuteExW), PawnIO SHA-256 verified setup launcher,
+//! Windows theme detection, and working-set RAM trimming.
 
 use std::fs::File;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -21,11 +22,83 @@ pub enum PawnIoSetupResult {
     RestartRequired,
 }
 
-/// Returns path to `PawnIO_setup.exe` next to our executable if its SHA-256 matches the pinned official hash.
-pub fn find_verified_pawnio_setup() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let candidate = exe.parent()?.join(PAWNIO_SETUP_FILENAME);
-    let mut file = File::open(&candidate).ok()?;
+/// Escapes special XML characters for Windows Task Scheduler XML generation.
+pub fn escape_xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Builds the UTF-16 Task Scheduler XML for elevated logon autostart (`HighestAvailable`, `PT0S`, battery-safe).
+pub fn build_elevated_task_xml(exe_path: &str) -> String {
+    let exe_xml = escape_xml(exe_path);
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Starts RustyEngine minimized with Administrator privileges (no UAC prompt) for full PawnIO hardware telemetry.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe_xml}</Command>
+      <Arguments>--minimized</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#
+    )
+}
+
+/// Returns true if `exe` resides under a protected Windows Program Files directory.
+/// Prevents creating a `HighestAvailable` logon task pointing to a user-writable folder (LPE guard).
+pub fn is_exe_in_protected_install_dir(exe: &Path) -> bool {
+    let lower = exe.to_string_lossy().to_ascii_lowercase();
+    let mut protected_roots = vec![
+        r"c:\program files\".to_string(),
+        r"c:\program files (x86)\".to_string(),
+    ];
+    for var in ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+        if let Ok(val) = std::env::var(var)
+            && !val.trim().is_empty()
+        {
+            let mut root = val.trim().to_ascii_lowercase();
+            if !root.ends_with('\\') {
+                root.push('\\');
+            }
+            protected_roots.push(root);
+        }
+    }
+    protected_roots.iter().any(|root| lower.starts_with(root))
+}
+
+/// Computes lowercase hex SHA-256 of a file.
+pub fn compute_file_sha256(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -35,11 +108,20 @@ pub fn find_verified_pawnio_setup() -> Option<PathBuf> {
         }
         hasher.update(&buf[..n]);
     }
-    let hex: String = hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+/// Returns path to `PawnIO_setup.exe` next to our executable if its SHA-256 matches the pinned official hash.
+pub fn find_verified_pawnio_setup() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let candidate = exe.parent()?.join(PAWNIO_SETUP_FILENAME);
+    let hex = compute_file_sha256(&candidate)?;
     if hex.eq_ignore_ascii_case(PAWNIO_SETUP_SHA256) {
         Some(candidate)
     } else {
@@ -55,25 +137,36 @@ pub fn is_pawnio_bundled() -> bool {
 mod win_impl {
     use super::*;
     use std::ffi::OsStr;
+    use std::fs::OpenOptions;
+    use std::io::Write;
     use std::os::windows::ffi::OsStrExt;
     use std::process::Command;
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HLOCAL,
+        LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0,
+    };
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows::Win32::Security::{
-        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_ELEVATION,
+        TOKEN_QUERY, TokenElevation,
     };
     use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
-        RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
+        RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows::Win32::System::Threading::{
-        CreateEventW, CreateMutexW, GetCurrentProcess, OpenProcessToken, ReleaseMutex, SetEvent,
-        WaitForSingleObject,
+        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentProcess, GetExitCodeProcess,
+        OpenEventW, OpenProcessToken, ReleaseMutex, SetEvent, WaitForSingleObject,
     };
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, SW_SHOWNORMAL};
+    use windows::Win32::UI::Shell::{
+        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, SW_HIDE, SW_SHOWNORMAL,
+    };
     use windows::core::PCWSTR;
 
     const RUN_KEY_PATH: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -93,45 +186,112 @@ mod win_impl {
             .collect()
     }
 
-    pub struct SingleInstanceGuard {
-        mutex: HANDLE,
-        show_event: HANDLE,
-        exit_event: HANDLE,
+    struct OwnedHandle(HANDLE);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
     }
 
-    unsafe impl Send for SingleInstanceGuard {}
-    unsafe impl Sync for SingleInstanceGuard {}
+    /// RAII wrapper for a `SECURITY_DESCRIPTOR` allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+    struct SharedSecurityAttrs {
+        sd: PSECURITY_DESCRIPTOR,
+        sa: SECURITY_ATTRIBUTES,
+    }
+
+    impl SharedSecurityAttrs {
+        /// Grants Administrators + SYSTEM full control and Authenticated Users synchronize/signal rights
+        /// at Medium integrity so non-elevated Start Menu shortcuts can signal an elevated tray instance.
+        fn new_user_accessible() -> Option<Self> {
+            let sddl = to_wide("D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;0x001F0003;;;AU)S:(ML;;NW;;;ME)");
+            let mut sd = PSECURITY_DESCRIPTOR::default();
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    PCWSTR(sddl.as_ptr()),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    None,
+                )
+                .ok()?;
+            }
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.0,
+                bInheritHandle: false.into(),
+            };
+            Some(Self { sd, sa })
+        }
+
+        fn as_ptr(&self) -> *const SECURITY_ATTRIBUTES {
+            &self.sa
+        }
+    }
+
+    impl Drop for SharedSecurityAttrs {
+        fn drop(&mut self) {
+            if !self.sd.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(HLOCAL(self.sd.0));
+                }
+            }
+        }
+    }
+
+    /// Must remain on the main thread (Win32 mutexes have thread affinity).
+    pub struct SingleInstanceGuard {
+        mutex: OwnedHandle,
+        show_event: OwnedHandle,
+        exit_event: OwnedHandle,
+    }
 
     impl SingleInstanceGuard {
         pub fn try_acquire(is_elevated: bool, show_existing: bool) -> Option<Self> {
             let m_name = to_wide(MUTEX_NAME);
             let s_name = to_wide(SHOW_EVENT_NAME);
             let e_name = to_wide(EXIT_EVENT_NAME);
+            let sec = SharedSecurityAttrs::new_user_accessible();
+            let sa_ptr = sec.as_ref().map(SharedSecurityAttrs::as_ptr);
 
             unsafe {
-                let mutex = CreateMutexW(None, true, PCWSTR(m_name.as_ptr())).ok()?;
+                let mutex = match CreateMutexW(sa_ptr, true, PCWSTR(m_name.as_ptr())) {
+                    Ok(h) => OwnedHandle(h),
+                    Err(_) if GetLastError() == ERROR_ACCESS_DENIED => {
+                        // Existing elevated instance with stricter DACL: signal show_event if accessible.
+                        if show_existing
+                            && let Ok(ev) =
+                                OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(s_name.as_ptr()))
+                        {
+                            let _ = AllowSetForegroundWindow(u32::MAX);
+                            let _ = SetEvent(ev);
+                            let _ = CloseHandle(ev);
+                        }
+                        return None;
+                    }
+                    Err(_) => return None,
+                };
+
                 let already_exists = GetLastError() == ERROR_ALREADY_EXISTS;
-                let show_event = CreateEventW(None, false, false, PCWSTR(s_name.as_ptr())).ok()?;
-                let exit_event = CreateEventW(None, false, false, PCWSTR(e_name.as_ptr())).ok()?;
+                let show_event =
+                    OwnedHandle(CreateEventW(sa_ptr, false, false, PCWSTR(s_name.as_ptr())).ok()?);
+                let exit_event =
+                    OwnedHandle(CreateEventW(sa_ptr, false, false, PCWSTR(e_name.as_ptr())).ok()?);
 
                 if already_exists {
                     if is_elevated {
-                        let _ = SetEvent(exit_event);
-                        let w = WaitForSingleObject(mutex, 12_000);
-                        if w != WAIT_OBJECT_0 {
-                            let _ = CloseHandle(show_event);
-                            let _ = CloseHandle(exit_event);
-                            let _ = CloseHandle(mutex);
+                        let _ = SetEvent(exit_event.0);
+                        let w = WaitForSingleObject(mutex.0, 12_000);
+                        if w != WAIT_OBJECT_0 && w != WAIT_ABANDONED {
                             return None;
                         }
                     } else {
                         if show_existing {
                             let _ = AllowSetForegroundWindow(u32::MAX);
-                            let _ = SetEvent(show_event);
+                            let _ = SetEvent(show_event.0);
                         }
-                        let _ = CloseHandle(show_event);
-                        let _ = CloseHandle(exit_event);
-                        let _ = CloseHandle(mutex);
                         return None;
                     }
                 }
@@ -145,21 +305,18 @@ mod win_impl {
         }
 
         pub fn poll_show_requested(&self) -> bool {
-            unsafe { WaitForSingleObject(self.show_event, 0) == WAIT_OBJECT_0 }
+            unsafe { WaitForSingleObject(self.show_event.0, 0) == WAIT_OBJECT_0 }
         }
 
         pub fn poll_exit_requested(&self) -> bool {
-            unsafe { WaitForSingleObject(self.exit_event, 0) == WAIT_OBJECT_0 }
+            unsafe { WaitForSingleObject(self.exit_event.0, 0) == WAIT_OBJECT_0 }
         }
     }
 
     impl Drop for SingleInstanceGuard {
         fn drop(&mut self) {
             unsafe {
-                let _ = ReleaseMutex(self.mutex);
-                let _ = CloseHandle(self.show_event);
-                let _ = CloseHandle(self.exit_event);
-                let _ = CloseHandle(self.mutex);
+                let _ = ReleaseMutex(self.mutex.0);
             }
         }
     }
@@ -170,6 +327,7 @@ mod win_impl {
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
                 return false;
             }
+            let _guard = OwnedHandle(token);
             let mut elev = TOKEN_ELEVATION::default();
             let mut size = 0u32;
             let ok = GetTokenInformation(
@@ -180,7 +338,6 @@ mod win_impl {
                 &mut size,
             )
             .is_ok();
-            let _ = CloseHandle(token);
             ok && elev.TokenIsElevated != 0
         }
     }
@@ -216,6 +373,39 @@ mod win_impl {
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
             );
+        }
+    }
+
+    /// Reads Windows `AppsUseLightTheme` registry preference for `PillTheme::AutoWindows`.
+    pub fn is_windows_light_theme() -> bool {
+        let path = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let name = to_wide("AppsUseLightTheme");
+        let mut hkey = HKEY::default();
+        unsafe {
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(path.as_ptr()),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let mut kind = windows::Win32::System::Registry::REG_VALUE_TYPE::default();
+            let mut val = 0u32;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let res = RegQueryValueExW(
+                hkey,
+                PCWSTR(name.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some((&mut val as *mut u32).cast()),
+                Some(&mut size),
+            );
+            let _ = RegCloseKey(hkey);
+            res.is_ok() && kind == REG_DWORD && val != 0
         }
     }
 
@@ -307,63 +497,42 @@ mod win_impl {
     }
 
     /// Enables or disables elevated logon autostart via Windows Task Scheduler (`HighestAvailable`).
-    /// Uses an explicit Task XML so `ExecutionTimeLimit` is unlimited (`PT0S`) and laptop battery
-    /// power never blocks or terminates the background monitor.
+    /// Uses an explicit random-UUID Task XML file + `ShellExecuteExW` (`SEE_MASK_NOCLOSEPROCESS`)
+    /// so we wait for real exit status, never suffer predictable-path TOCTOU, never wipe existing
+    /// HKCU Run autostart if UAC is declined, and guard against LPE from user-writable folders.
     pub fn set_elevated_startup_enabled(enabled: bool) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
 
         if enabled {
-            // Avoid double-launching alongside standard HKCU Run key
-            set_startup_enabled(false);
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let exe_xml = escape_xml(&exe.to_string_lossy());
-            let task_xml = format!(
-                r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>Starts RustyEngine minimized with Administrator privileges (no UAC prompt) for full PawnIO hardware telemetry.</Description>
-  </RegistrationInfo>
-  <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-    </LogonTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Author">
-      <LogonType>InteractiveToken</LogonType>
-      <RunLevel>HighestAvailable</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>true</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
-    <AllowStartOnDemand>true</AllowStartOnDemand>
-    <Enabled>true</Enabled>
-    <Hidden>false</Hidden>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>7</Priority>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>{exe_xml}</Command>
-      <Arguments>--minimized</Arguments>
-    </Exec>
-  </Actions>
-</Task>"#
-            );
+            if !is_exe_in_protected_install_dir(&exe) {
+                return Err(
+                    "Elevated autostart requires RustyEngine to be installed in Program Files (prevents privilege escalation from user-writable folders)."
+                        .to_string(),
+                );
+            }
 
-            let xml_path = std::env::temp_dir().join("rusty-engine-task.xml");
+            let task_xml = build_elevated_task_xml(&exe.to_string_lossy());
+            let xml_path = std::env::temp_dir().join(format!(
+                "rusty-engine-task-{}.xml",
+                uuid::Uuid::new_v4().simple()
+            ));
             let utf16_bytes: Vec<u8> = std::iter::once(0xFEFFu16)
                 .chain(task_xml.encode_utf16())
                 .flat_map(u16::to_le_bytes)
                 .collect();
-            std::fs::write(&xml_path, utf16_bytes).map_err(|e| e.to_string())?;
 
-            let ok = if is_running_as_administrator() {
+            {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&xml_path)
+                    .map_err(|e| e.to_string())?;
+                f.write_all(&utf16_bytes).map_err(|e| e.to_string())?;
+                f.sync_all().map_err(|e| e.to_string())?;
+            }
+
+            let exit_code = if is_running_as_administrator() {
                 Command::new("schtasks.exe")
                     .args([
                         "/Create",
@@ -375,24 +544,23 @@ mod win_impl {
                     ])
                     .creation_flags(CREATE_NO_WINDOW)
                     .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false)
+                    .ok()
+                    .and_then(|o| o.status.code())
+                    .map(|c| c as u32)
             } else {
                 let args = format!(
                     "/Create /TN \"{}\" /XML \"{}\" /F",
                     SCHEDULED_TASK_NAME,
                     xml_path.to_string_lossy()
                 );
-                run_elevated_helper("schtasks.exe", &args)
+                run_elevated_and_wait("schtasks.exe", &args, SW_HIDE)
             };
 
-            // Give UAC helper a moment to read the XML before removing it
-            if !is_running_as_administrator() {
-                std::thread::sleep(std::time::Duration::from_millis(800));
-            }
             let _ = std::fs::remove_file(&xml_path);
 
-            if ok || is_elevated_startup_enabled() {
+            if exit_code == Some(0) {
+                // Only clear standard HKCU Run key after elevated task creation succeeds.
+                set_startup_enabled(false);
                 Ok(())
             } else {
                 Err(
@@ -401,19 +569,20 @@ mod win_impl {
                 )
             }
         } else {
-            let ok = if is_running_as_administrator() {
+            let exit_code = if is_running_as_administrator() {
                 Command::new("schtasks.exe")
                     .args(["/Delete", "/TN", SCHEDULED_TASK_NAME, "/F"])
                     .creation_flags(CREATE_NO_WINDOW)
                     .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false)
+                    .ok()
+                    .and_then(|o| o.status.code())
+                    .map(|c| c as u32)
             } else {
                 let args = format!("/Delete /TN \"{}\" /F", SCHEDULED_TASK_NAME);
-                run_elevated_helper("schtasks.exe", &args)
+                run_elevated_and_wait("schtasks.exe", &args, SW_HIDE)
             };
 
-            if ok || !is_elevated_startup_enabled() {
+            if exit_code == Some(0) || !is_elevated_startup_enabled() {
                 Ok(())
             } else {
                 Err("Failed to remove elevated startup task.".to_string())
@@ -421,44 +590,63 @@ mod win_impl {
         }
     }
 
-    fn run_elevated_helper(exe: &str, params: &str) -> bool {
+    fn run_elevated_and_wait(
+        exe: &str,
+        params: &str,
+        show: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
+    ) -> Option<u32> {
         let verb = to_wide("runas");
         let file = to_wide(exe);
         let args = to_wide(params);
-        let res = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(verb.as_ptr()),
-                PCWSTR(file.as_ptr()),
-                PCWSTR(args.as_ptr()),
-                PCWSTR::null(),
-                windows::Win32::UI::WindowsAndMessaging::SW_HIDE,
-            )
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(file.as_ptr()),
+            lpParameters: if params.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(args.as_ptr())
+            },
+            nShow: show.0,
+            ..Default::default()
         };
-        (res.0 as isize) > 32
-    }
 
-    fn escape_xml(s: &str) -> String {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
+        unsafe {
+            if ShellExecuteExW(&mut sei).is_err() || sei.hProcess.is_invalid() {
+                return None;
+            }
+            let proc = OwnedHandle(sei.hProcess);
+            let wait = WaitForSingleObject(proc.0, 120_000);
+            if wait != WAIT_OBJECT_0 {
+                return None;
+            }
+            let mut exit_code = u32::MAX;
+            GetExitCodeProcess(proc.0, &mut exit_code).ok()?;
+            Some(exit_code)
+        }
     }
 
     pub fn run_pawnio_setup() -> PawnIoSetupResult {
         let Some(setup_path) = find_verified_pawnio_setup() else {
             return PawnIoSetupResult::NotInstalled;
         };
-        let exit_code = Command::new(setup_path)
-            .status()
-            .ok()
-            .and_then(|s| s.code())
-            .unwrap_or(-1);
+        let setup_str = setup_path.to_string_lossy().to_string();
+        let exit_code = if is_running_as_administrator() {
+            Command::new(&setup_path)
+                .status()
+                .ok()
+                .and_then(|s| s.code())
+                .map(|c| c as u32)
+        } else {
+            // Use ShellExecuteExW("runas") so requireAdministrator installers never fail with ERROR_ELEVATION_REQUIRED (740).
+            run_elevated_and_wait(&setup_str, "", SW_SHOWNORMAL)
+        };
 
         if !rusty_engine_telemetry::TelemetryService::is_pawnio_installed() {
             return PawnIoSetupResult::NotInstalled;
         }
-        if exit_code == 3010 {
+        if exit_code == Some(3010) {
             PawnIoSetupResult::RestartRequired
         } else {
             PawnIoSetupResult::Installed
@@ -496,6 +684,9 @@ mod win_impl {
         false
     }
     pub fn open_url(_url: &str) {}
+    pub fn is_windows_light_theme() -> bool {
+        false
+    }
     pub fn is_startup_enabled() -> bool {
         false
     }
@@ -513,3 +704,36 @@ mod win_impl {
 }
 
 pub use win_impl::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_escape_handles_all_five_xml_entities() {
+        assert_eq!(
+            escape_xml(r#"C:\Apps\A&B<'test'>"Rusty""#),
+            r#"C:\Apps\A&amp;B&lt;&apos;test&apos;&gt;&quot;Rusty&quot;"#
+        );
+    }
+
+    #[test]
+    fn task_xml_sets_unlimited_runtime_and_battery_safe_flags() {
+        let xml = build_elevated_task_xml(r"C:\Program Files\RustyEngine\RustyEngine.exe");
+        assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains(r"<Command>C:\Program Files\RustyEngine\RustyEngine.exe</Command>"));
+    }
+
+    #[test]
+    fn protected_install_dir_rejects_user_writable_paths() {
+        assert!(is_exe_in_protected_install_dir(Path::new(
+            r"C:\Program Files\RustyEngine\RustyEngine.exe"
+        )));
+        assert!(!is_exe_in_protected_install_dir(Path::new(
+            r"C:\Users\Alice\Downloads\RustyEngine\RustyEngine.exe"
+        )));
+    }
+}

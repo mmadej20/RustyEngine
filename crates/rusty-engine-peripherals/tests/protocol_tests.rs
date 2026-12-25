@@ -257,3 +257,34 @@ fn incott_sleep_retains_cached_battery_and_dpi_never_shows_zero() {
 
     let _ = std::fs::remove_file(&tmp_cache);
 }
+
+#[test]
+fn steelseries_nova5_rejects_unrelated_async_gg_frames() {
+    // Non-0xB0 async frame (e.g., volume/sidetone/EQ report from SteelSeries GG) must be ignored.
+    let mut gg_noise = [0u8; 64];
+    gg_noise[0] = 0x25; // unrelated command byte
+    gg_noise[1] = 0x02; // would falsely look like Offline if 0xB0 wasn't checked!
+    gg_noise[3] = 42;
+    assert_eq!(steelseries::parse_nova5_status_frame(&gg_noise), None);
+
+    let mut gg_noise_prefixed = [0u8; 65];
+    gg_noise_prefixed[0] = 0x00;
+    gg_noise_prefixed[1] = 0x31;
+    gg_noise_prefixed[4] = 55;
+    assert_eq!(
+        steelseries::parse_nova5_status_frame(&gg_noise_prefixed),
+        None
+    );
+}
+
+#[test]
+fn incott_hw_dpi_decodes_minimum_50_dpi_step() {
+    assert_eq!(
+        incott::decode_incott_hw_dpi(0, incott::IncottSensor::Paw3950),
+        Some(50)
+    );
+    assert_eq!(
+        incott::decode_incott_hw_dpi(31, incott::IncottSensor::Paw3950),
+        Some(1600)
+    );
+}

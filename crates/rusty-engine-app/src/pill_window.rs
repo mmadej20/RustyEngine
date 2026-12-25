@@ -1,7 +1,9 @@
 //! Native Win32 Layered Window host for the Floating Pill Widget.
 //! Uses `WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE` + `UpdateLayeredWindow`
-//! so it uses ~0.5 MB RAM, 0% GPU/CPU when idle, never appears in Alt+Tab, and never steals game focus.
+//! with event-driven wakeup (`MsgWaitForMultipleObjects`), multi-monitor magnetic snapping,
+//! `WM_CAPTURECHANGED` drag safety, and full GDI cleanup (~0.5 MB RAM, ~0% CPU/GPU idle).
 
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use rusty_engine_core::models::AppConfig;
@@ -25,13 +27,13 @@ mod win_pill {
     use crate::pill_renderer::{PillRenderer, RenderedPill};
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
         CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-        ReleaseDC, SelectObject,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC,
+        SelectObject,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -39,9 +41,10 @@ mod win_pill {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
         GetSystemMetrics, GetWindowLongW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, MSG,
-        PM_REMOVE, PeekMessageW, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
-        SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowLongW, SetWindowPos,
-        ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW,
+        SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+        UnregisterClassW, UpdateLayeredWindow, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MOUSEMOVE, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
@@ -59,6 +62,26 @@ mod win_pill {
 
     static DRAG_STATE: Mutex<Option<DragState>> = Mutex::new(None);
 
+    unsafe fn work_area_for_window(hwnd: HWND) -> RECT {
+        unsafe {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !hmon.is_invalid() && GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                mi.rcWork
+            } else {
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: GetSystemMetrics(SM_CXSCREEN),
+                    bottom: GetSystemMetrics(SM_CYSCREEN),
+                }
+            }
+        }
+    }
+
     unsafe extern "system" fn pill_wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -72,7 +95,7 @@ mod win_pill {
                         && let Some(st) = guard.as_mut()
                         && !st.locked
                     {
-                        let mut rc = windows::Win32::Foundation::RECT::default();
+                        let mut rc = RECT::default();
                         let _ = GetWindowRect(hwnd, &mut rc);
                         let lx = (lparam.0 & 0xFFFF) as i16 as i32;
                         let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -90,7 +113,7 @@ mod win_pill {
                         && let Some(st) = guard.as_ref()
                         && st.dragging
                     {
-                        let mut rc = windows::Win32::Foundation::RECT::default();
+                        let mut rc = RECT::default();
                         let _ = GetWindowRect(hwnd, &mut rc);
                         let lx = (lparam.0 & 0xFFFF) as i16 as i32;
                         let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -99,20 +122,19 @@ mod win_pill {
                         let mut nx = st.win_x + (cur_x - st.start_x);
                         let mut ny = st.win_y + (cur_y - st.start_y);
 
-                        // Magnetic snap to primary screen edges (within 12 px)
-                        let sw = GetSystemMetrics(SM_CXSCREEN);
-                        let sh = GetSystemMetrics(SM_CYSCREEN);
+                        // Multi-monitor magnetic snap to the current monitor's work area edges (within 12 px)
+                        let work = work_area_for_window(hwnd);
                         let ww = rc.right - rc.left;
                         let wh = rc.bottom - rc.top;
-                        if nx.abs() < 12 {
-                            nx = 8;
-                        } else if (sw - (nx + ww)).abs() < 12 {
-                            nx = sw - ww - 8;
+                        if (nx - work.left).abs() < 12 {
+                            nx = work.left + 8;
+                        } else if (work.right - (nx + ww)).abs() < 12 {
+                            nx = work.right - ww - 8;
                         }
-                        if ny.abs() < 12 {
-                            ny = 8;
-                        } else if (sh - (ny + wh)).abs() < 12 {
-                            ny = sh - wh - 8;
+                        if (ny - work.top).abs() < 12 {
+                            ny = work.top + 8;
+                        } else if (work.bottom - (ny + wh)).abs() < 12 {
+                            ny = work.bottom - wh - 8;
                         }
 
                         let _ = SetWindowPos(hwnd, None, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
@@ -127,12 +149,20 @@ mod win_pill {
                     {
                         st.dragging = false;
                         let _ = ReleaseCapture();
-                        let mut rc = windows::Win32::Foundation::RECT::default();
+                        let mut rc = RECT::default();
                         let _ = GetWindowRect(hwnd, &mut rc);
                         dropped = Some((rc.left, rc.top, Arc::clone(&st.callback)));
                     }
                     if let Some((x, y, cb)) = dropped {
                         cb(PillCommand::PositionChanged(x, y));
+                    }
+                    LRESULT(0)
+                }
+                WM_CAPTURECHANGED => {
+                    if let Ok(mut guard) = DRAG_STATE.lock()
+                        && let Some(st) = guard.as_mut()
+                    {
+                        st.dragging = false;
                     }
                     LRESULT(0)
                 }
@@ -152,9 +182,23 @@ mod win_pill {
     }
 
     fn push_layered_surface(hwnd: HWND, pill: &RenderedPill) {
+        let expected_len = (pill.width as usize)
+            .checked_mul(pill.height as usize)
+            .and_then(|n| n.checked_mul(4));
+        if expected_len != Some(pill.bgra_premul.len()) || pill.width == 0 || pill.height == 0 {
+            return;
+        }
+
         unsafe {
             let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return;
+            }
             let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_invalid() {
+                ReleaseDC(None, screen_dc);
+                return;
+            }
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -169,38 +213,38 @@ mod win_pill {
             };
 
             let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            if let Ok(hbmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-                && !bits.is_null()
-            {
-                std::ptr::copy_nonoverlapping(
-                    pill.bgra_premul.as_ptr(),
-                    bits.cast::<u8>(),
-                    pill.bgra_premul.len(),
-                );
-                let old = SelectObject(mem_dc, hbmp);
-                let sz = SIZE {
-                    cx: pill.width as i32,
-                    cy: pill.height as i32,
-                };
-                let src = POINT { x: 0, y: 0 };
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                let _ = UpdateLayeredWindow(
-                    hwnd,
-                    screen_dc,
-                    None,
-                    Some(&sz),
-                    mem_dc,
-                    Some(&src),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                );
-                SelectObject(mem_dc, old);
+            if let Ok(hbmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                if !bits.is_null() {
+                    std::ptr::copy_nonoverlapping(
+                        pill.bgra_premul.as_ptr(),
+                        bits.cast::<u8>(),
+                        pill.bgra_premul.len(),
+                    );
+                    let old = SelectObject(mem_dc, hbmp);
+                    let sz = SIZE {
+                        cx: pill.width as i32,
+                        cy: pill.height as i32,
+                    };
+                    let src = POINT { x: 0, y: 0 };
+                    let blend = BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: 255,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                    };
+                    let _ = UpdateLayeredWindow(
+                        hwnd,
+                        screen_dc,
+                        None,
+                        Some(&sz),
+                        mem_dc,
+                        Some(&src),
+                        COLORREF(0),
+                        Some(&blend),
+                        ULW_ALPHA,
+                    );
+                    SelectObject(mem_dc, old);
+                }
                 let _ = DeleteObject(hbmp);
             }
             let _ = DeleteDC(mem_dc);
@@ -211,6 +255,7 @@ mod win_pill {
     pub fn spawn_pill_thread(
         config: Arc<Mutex<AppConfig>>,
         peripherals: Arc<Mutex<Vec<PeripheralState>>>,
+        dirty_rev: Arc<AtomicU64>,
         running: Arc<AtomicBool>,
         callback: PillCallback,
     ) -> std::thread::JoinHandle<()> {
@@ -234,11 +279,14 @@ mod win_pill {
 
                     let sw = GetSystemMetrics(SM_CXSCREEN);
                     let sh = GetSystemMetrics(SM_CYSCREEN);
-                    let (init_x, init_y) = {
+                    let default_x = (sw - 260).max(16);
+                    let default_y = (sh - 96).max(16);
+                    let (init_x, init_y, mut last_cfg_pos) = {
                         let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                         (
-                            cfg.pill_widget.pos_x.unwrap_or((sw - 260).max(16)),
-                            cfg.pill_widget.pos_y.unwrap_or((sh - 96).max(16)),
+                            cfg.pill_widget.pos_x.unwrap_or(default_x),
+                            cfg.pill_widget.pos_y.unwrap_or(default_y),
+                            (cfg.pill_widget.pos_x, cfg.pill_widget.pos_y),
                         )
                     };
 
@@ -256,6 +304,7 @@ mod win_pill {
                         hinstance,
                         None,
                     ) else {
+                        let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
                         return;
                     };
 
@@ -272,14 +321,29 @@ mod win_pill {
                     }
 
                     let renderer = PillRenderer::new();
-                    let mut last_signature = String::new();
+                    let mut last_rendered_rev = u64::MAX;
                     let mut last_visible = false;
+                    let mut dpi_flash_deadline: Option<std::time::Instant> = None;
 
                     while running.load(Ordering::Relaxed) {
+                        // Event-driven wait: wakes immediately on Win32 mouse/drag input (native 60-240Hz!),
+                        // and checks dirty_rev every 250ms when idle (0 allocations while nothing changes).
+                        let _ = MsgWaitForMultipleObjects(None, false, 250, QS_ALLINPUT);
+
                         let mut msg = MSG::default();
                         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                             let _ = TranslateMessage(&msg);
                             DispatchMessageW(&msg);
+                        }
+
+                        let flash_expired =
+                            dpi_flash_deadline.is_some_and(|dl| std::time::Instant::now() >= dl);
+                        let cur_rev = dirty_rev.load(Ordering::Relaxed);
+                        if cur_rev == last_rendered_rev && last_visible && !flash_expired {
+                            continue;
+                        }
+                        if flash_expired {
+                            dpi_flash_deadline = None;
                         }
 
                         let cfg_snap = config.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -294,27 +358,45 @@ mod win_pill {
                             st.locked = cfg_snap.pill_widget.lock_position;
                         }
 
+                        // Support "Reset Position" (pos_x/pos_y transitioned to None)
+                        let cur_cfg_pos = (cfg_snap.pill_widget.pos_x, cfg_snap.pill_widget.pos_y);
+                        if cur_cfg_pos != last_cfg_pos {
+                            if cur_cfg_pos == (None, None) {
+                                let _ = SetWindowPos(
+                                    hwnd,
+                                    None,
+                                    default_x,
+                                    default_y,
+                                    0,
+                                    0,
+                                    SWP_NOSIZE | SWP_NOACTIVATE,
+                                );
+                            }
+                            last_cfg_pos = cur_cfg_pos;
+                        }
+
                         if !cfg_snap.pill_widget.enabled {
                             if last_visible {
                                 let _ = ShowWindow(hwnd, SW_HIDE);
                                 last_visible = false;
                             }
-                            std::thread::sleep(Duration::from_millis(120));
+                            last_rendered_rev = cur_rev;
                             continue;
                         }
 
-                        // Sync click-through & topmost flags
+                        // Sync click-through & topmost flags using bitmask so OS-managed ex-style bits never thrash
+                        let managed_mask = (WS_EX_TOPMOST | WS_EX_TRANSPARENT).0;
                         let cur_ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-                        let mut desired_ex =
-                            (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE).0;
+                        let mut desired_managed = 0u32;
                         if cfg_snap.pill_widget.always_on_top {
-                            desired_ex |= WS_EX_TOPMOST.0;
+                            desired_managed |= WS_EX_TOPMOST.0;
                         }
                         if cfg_snap.pill_widget.click_through {
-                            desired_ex |= WS_EX_TRANSPARENT.0;
+                            desired_managed |= WS_EX_TRANSPARENT.0;
                         }
-                        if cur_ex != desired_ex {
-                            SetWindowLongW(hwnd, GWL_EXSTYLE, desired_ex as i32);
+                        if (cur_ex & managed_mask) != desired_managed {
+                            let new_ex = (cur_ex & !managed_mask) | desired_managed;
+                            SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex as i32);
                             let z = if cfg_snap.pill_widget.always_on_top {
                                 HWND_TOPMOST
                             } else {
@@ -331,48 +413,32 @@ mod win_pill {
                             );
                         }
 
-                        // Event-driven redraw: only render & call UpdateLayeredWindow when visible content changes!
-                        let sig = format!(
-                            "{:?}|{:?}|{:?}",
-                            cfg_snap.pill_widget,
-                            cfg_snap.peripherals.device_aliases,
-                            periph_snap
-                                .iter()
-                                .map(|p| (
-                                    &p.id,
-                                    p.status,
-                                    p.effective_battery_percent(),
-                                    p.is_charging(),
-                                    p.dpi.as_ref().map(|d| (
-                                        d.dpi_x,
-                                        d.polling_rate_hz,
-                                        d.changed_at_ms
-                                    ))
-                                ))
-                                .collect::<Vec<_>>()
+                        let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                        let rendered = renderer.render(
+                            &periph_snap,
+                            &cfg_snap.pill_widget,
+                            &cfg_snap.peripherals,
+                            &cfg_snap.battery_alert,
+                            dpi,
                         );
-
-                        if sig != last_signature || !last_visible {
-                            let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-                            let rendered = renderer.render(
-                                &periph_snap,
-                                &cfg_snap.pill_widget,
-                                &cfg_snap.peripherals,
-                                cfg_snap.battery_alert.default_threshold_percent,
-                                dpi,
+                        if rendered.segments.iter().any(|s| s.is_dpi_highlighted) {
+                            dpi_flash_deadline = Some(
+                                std::time::Instant::now() + std::time::Duration::from_millis(1600),
                             );
-                            push_layered_surface(hwnd, &rendered);
-                            if !last_visible {
-                                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                                last_visible = true;
-                            }
-                            last_signature = sig;
                         }
-
-                        std::thread::sleep(Duration::from_millis(60));
+                        push_layered_surface(hwnd, &rendered);
+                        if !last_visible {
+                            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                            last_visible = true;
+                        }
+                        last_rendered_rev = cur_rev;
                     }
 
                     let _ = DestroyWindow(hwnd);
+                    if let Ok(mut guard) = DRAG_STATE.lock() {
+                        *guard = None;
+                    }
+                    let _ = UnregisterClassW(PCWSTR(class_name.as_ptr()), hinstance);
                 }
             })
             .expect("spawn pill widget thread")
@@ -382,12 +448,13 @@ mod win_pill {
 #[cfg(not(windows))]
 mod win_pill {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     pub fn spawn_pill_thread(
         _config: Arc<Mutex<AppConfig>>,
         _peripherals: Arc<Mutex<Vec<PeripheralState>>>,
+        _dirty_rev: Arc<AtomicU64>,
         running: Arc<AtomicBool>,
         _callback: PillCallback,
     ) -> std::thread::JoinHandle<()> {

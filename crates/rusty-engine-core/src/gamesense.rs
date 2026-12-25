@@ -39,6 +39,8 @@ struct InnerState {
     last_error: Option<String>,
     bound_device: Option<OledDeviceSpec>,
     bound_mode: Option<OledRenderMode>,
+    last_attempt_device: Option<OledDeviceSpec>,
+    last_attempt_mode: Option<OledRenderMode>,
     last_heartbeat: Option<Instant>,
     next_reconnect_attempt: Option<Instant>,
 }
@@ -74,6 +76,8 @@ impl GameSenseClient {
                 last_error: None,
                 bound_device: None,
                 bound_mode: None,
+                last_attempt_device: None,
+                last_attempt_mode: None,
                 last_heartbeat: None,
                 next_reconnect_attempt: None,
             }),
@@ -177,35 +181,38 @@ impl GameSenseClientApi for GameSenseClient {
     }
 
     fn ensure_connected(&self, device_spec: OledDeviceSpec, render_mode: OledRenderMode) -> bool {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.state == GameSenseConnectionState::Connected
-            && guard.bound_device == Some(device_spec)
-            && guard.bound_mode == Some(render_mode)
-            && guard.base_url.is_some()
-        {
-            return true;
-        }
-
         let now = Instant::now();
-        if let Some(next) = guard.next_reconnect_attempt
-            && now < next
-            && guard.bound_device == Some(device_spec)
-            && guard.bound_mode == Some(render_mode)
         {
-            return false;
-        }
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.state == GameSenseConnectionState::Connected
+                && guard.bound_device == Some(device_spec)
+                && guard.bound_mode == Some(render_mode)
+                && guard.base_url.is_some()
+            {
+                return true;
+            }
 
-        guard.state = GameSenseConnectionState::Connecting;
-        guard.last_error = None;
+            if let Some(next) = guard.next_reconnect_attempt
+                && now < next
+                && guard.last_attempt_device == Some(device_spec)
+                && guard.last_attempt_mode == Some(render_mode)
+            {
+                return false;
+            }
+
+            guard.state = GameSenseConnectionState::Connecting;
+            guard.last_error = None;
+            guard.last_attempt_device = Some(device_spec);
+            guard.last_attempt_mode = Some(render_mode);
+        }
 
         let Some(base_url) = (self.address_resolver)() else {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.state = GameSenseConnectionState::Error;
             guard.last_error = Some(Localizer::get("GameSense_CorePropsMissing"));
-            guard.next_reconnect_attempt = Some(now + Duration::from_secs(3));
+            guard.next_reconnect_attempt = Some(Instant::now() + Duration::from_secs(3));
             return false;
         };
-
-        guard.base_url = Some(base_url.clone());
 
         let metadata = json!({
             "game": Self::GAME_NAME,
@@ -215,6 +222,8 @@ impl GameSenseClientApi for GameSenseClient {
         });
 
         if let Err(err) = self.post_json(&format!("{base_url}/game_metadata"), &metadata) {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.base_url = Some(base_url);
             guard.state = GameSenseConnectionState::Error;
             guard.last_error = Some(err);
             guard.next_reconnect_attempt = Some(Instant::now() + Duration::from_secs(3));
@@ -227,15 +236,20 @@ impl GameSenseClientApi for GameSenseClient {
         };
 
         if let Err(err) = bind_res {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.base_url = Some(base_url);
             guard.state = GameSenseConnectionState::Error;
             guard.last_error = Some(err);
             guard.next_reconnect_attempt = Some(Instant::now() + Duration::from_secs(3));
             return false;
         }
 
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.base_url = Some(base_url);
         guard.bound_device = Some(device_spec);
         guard.bound_mode = Some(render_mode);
         guard.last_heartbeat = Some(Instant::now());
+        guard.next_reconnect_attempt = None;
         guard.state = GameSenseConnectionState::Connected;
         guard.last_error = None;
         true

@@ -344,7 +344,13 @@ impl ConfigService {
                 Self::normalize(&mut loaded);
                 loaded
             }
-            None => ConfigPresets::create_default(),
+            None => {
+                // Preserve unreadable config so user edits are never silently lost.
+                let mut bak = self.config_file_path.clone().into_os_string();
+                bak.push(".corrupt.bak");
+                let _ = fs::copy(&self.config_file_path, PathBuf::from(bak));
+                ConfigPresets::create_default()
+            }
         }
     }
 
@@ -356,7 +362,11 @@ impl ConfigService {
         }
         let json = serde_json::to_string_pretty(&normalized)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(&self.config_file_path, json)
+        let mut tmp_os = self.config_file_path.clone().into_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        fs::write(&tmp_path, json)?;
+        fs::rename(&tmp_path, &self.config_file_path)
     }
 
     pub fn export_to(&self, config: &AppConfig, destination: &Path) -> std::io::Result<()> {

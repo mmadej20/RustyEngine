@@ -325,3 +325,101 @@ fn scheduler_rotates_screens_and_respects_pause() {
     assert!(f3.is_paused);
     assert_eq!(frames.lock().unwrap().len(), 3);
 }
+
+#[test]
+fn gamesense_client_honors_reconnect_backoff() {
+    use rusty_engine_core::gamesense::GameSenseClient;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&calls);
+    let client = GameSenseClient::with_resolver(Box::new(move || {
+        calls_clone.fetch_add(1, Ordering::SeqCst);
+        None
+    }));
+
+    let spec = OledDeviceSpec::from_profile(OledDeviceProfile::ApexPro_128x40);
+    assert!(!client.ensure_connected(spec, OledRenderMode::Bitmap));
+    assert!(!client.ensure_connected(spec, OledRenderMode::Bitmap));
+    assert!(!client.ensure_connected(spec, OledRenderMode::Bitmap));
+    // Resolver should only be invoked once while within the 3s reconnect backoff window.
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn config_handles_explicit_json_nulls_and_backs_up_corrupt_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "rusty_engine_cfg_test_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let cfg_path = dir.join("config.json");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Explicit nulls from legacy C# JSON should deserialize cleanly to defaults
+    std::fs::write(
+        &cfg_path,
+        r#"{ "configVersion": 2, "screens": null, "temperatureAlert": null, "batteryAlert": null }"#,
+    )
+    .unwrap();
+    let svc = ConfigService::new(Some(cfg_path.clone()));
+    let loaded = svc.load();
+    assert_eq!(loaded.config_version, 3);
+    assert!(!loaded.screens.is_empty());
+
+    // 2. Corrupt JSON must be preserved as .corrupt.bak before returning defaults
+    std::fs::write(&cfg_path, "{ not valid json").unwrap();
+    let recovered = svc.load();
+    assert!(!recovered.screens.is_empty());
+    let bak_path = dir.join("config.json.corrupt.bak");
+    assert!(bak_path.exists());
+
+    // 3. Atomic save leaves no leftover .tmp file
+    svc.save(&recovered).unwrap();
+    assert!(!dir.join("config.json.tmp").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn battery_alert_respects_charging_and_per_device_thresholds() {
+    let snap = HardwareSnapshot {
+        peripherals: vec![
+            PeripheralState {
+                id: "incott:522c".to_string(),
+                default_name: "Incott G23 V2 Pro".to_string(),
+                driver_id: "incott".to_string(),
+                kind: PeripheralKind::Mouse,
+                connection: ConnectionKind::Dongle24Ghz,
+                status: DeviceStatus::Charging,
+                capabilities: PeripheralCapabilities::BATTERY | PeripheralCapabilities::CHARGING,
+                battery: Some(BatteryState::live(8, true)),
+                dpi: None,
+                updated_at: Utc::now(),
+            },
+            PeripheralState {
+                id: "steelseries:2232".to_string(),
+                default_name: "Arctis Nova 5".to_string(),
+                driver_id: "steelseries".to_string(),
+                kind: PeripheralKind::Headset,
+                connection: ConnectionKind::Dongle24Ghz,
+                status: DeviceStatus::Online,
+                capabilities: PeripheralCapabilities::BATTERY,
+                battery: Some(BatteryState::live(18, false)),
+                dpi: None,
+                updated_at: Utc::now(),
+            },
+        ],
+        ..Default::default()
+    };
+
+    let mut cfg = rusty_engine_core::models::BatteryAlertConfig::default();
+    // Default 15% should not fire (charging mouse is ignored, headset is 18%)
+    assert!(!snap.evaluate_battery_alert(&cfg).is_active);
+
+    // Per-device override of 20% for headset should trigger LowBattery alert
+    cfg.per_device_thresholds
+        .insert("steelseries:2232".to_string(), 20);
+    let alert = snap.evaluate_battery_alert(&cfg);
+    assert!(alert.is_active);
+    assert_eq!(alert.kind, AlertKind::LowBattery);
+    assert!(alert.detail.contains("18%"));
+}

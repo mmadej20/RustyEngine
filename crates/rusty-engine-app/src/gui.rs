@@ -1,14 +1,12 @@
 //! On-demand `egui` / `eframe` desktop editor for RustyEngine.
-//! Created only when the user opens the window and destroyed when minimized to System Tray,
-//! keeping background memory usage at ~5–13 MB RAM.
+//! Runs as a short-lived child process (`RustyEngine.exe --editor`) talking to the tray daemon
+//! over authenticated loopback IPC so closing to tray frees 100% of GPU/GUI RAM and reopening works indefinitely.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
-use chrono::Duration as ChronoDuration;
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
 use rusty_engine_core::config::{ConfigPresets, ConfigService};
-use rusty_engine_core::gamesense::{GameSenseClient, GameSenseClientApi, GameSenseConnectionState};
 use rusty_engine_core::localization::{AppLanguage, Localizer};
 use rusty_engine_core::models::{
     AppConfig, LayoutTemplate, MetricCatalog, MetricType, NetworkSpeedUnit, OledDeviceSpec,
@@ -16,12 +14,10 @@ use rusty_engine_core::models::{
     WidgetSlotConfig, localize_screen_names,
 };
 use rusty_engine_core::peripherals::{DeviceStatus, PeripheralState};
-use rusty_engine_core::scheduler::{RenderedFrame, ScreenSchedulerService};
-use rusty_engine_peripherals::PeripheralManager;
-use rusty_engine_telemetry::TelemetryService;
 
+use crate::ipc::{EditorSnapshot, IpcClient, IpcCommand, IpcResponse};
 use crate::pill_renderer::PillRenderer;
-use crate::windows_sys;
+use crate::windows_sys::{self, PawnIoSetupResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -33,17 +29,14 @@ enum ActiveTab {
     Settings,
 }
 
-pub struct SharedAppState {
-    pub config_service: ConfigService,
-    pub config: Arc<Mutex<AppConfig>>,
-    pub peripherals: Arc<Mutex<Vec<PeripheralState>>>,
-    pub peripheral_manager: Arc<PeripheralManager>,
-    pub scheduler: Arc<ScreenSchedulerService<TelemetryService, GameSenseClient>>,
-    pub last_frame: Arc<Mutex<Option<RenderedFrame>>>,
-    pub quit_requested: Arc<AtomicBool>,
-}
+pub fn run_editor_client(port: u16, token: String) {
+    let client = IpcClient::new(port, token);
+    let initial = match client.call(IpcCommand::GetState) {
+        Ok(IpcResponse::State(snap)) => *snap,
+        _ => return,
+    };
+    Localizer::set_language_opt(initial.config.language.as_deref());
 
-pub fn run_editor_window(shared: Arc<SharedAppState>) {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustyEngine")
@@ -52,7 +45,7 @@ pub fn run_editor_window(shared: Arc<SharedAppState>) {
         ..Default::default()
     };
 
-    let app = RustyEditorApp::new(shared);
+    let app = RustyEditorApp::new(client, initial);
     let _ = eframe::run_native(
         "RustyEngine",
         options,
@@ -61,13 +54,14 @@ pub fn run_editor_window(shared: Arc<SharedAppState>) {
             Ok(Box::new(app))
         }),
     );
-
-    // Reclaim GPU / UI working set after closing editor back to tray
-    windows_sys::trim_working_set();
 }
 
 struct RustyEditorApp {
-    shared: Arc<SharedAppState>,
+    client: IpcClient,
+    config_service: ConfigService,
+    snapshot: EditorSnapshot,
+    cfg: AppConfig,
+    last_poll: Instant,
     tab: ActiveTab,
     selected_screen_idx: usize,
     sensor_filter: String,
@@ -75,15 +69,19 @@ struct RustyEditorApp {
     pill_texture: Option<TextureHandle>,
     pill_renderer: PillRenderer,
     status_toast: Option<String>,
-    is_admin: bool,
-    pawnio_installed: bool,
-    pawnio_bundled: bool,
+    pawnio_rx: Option<Receiver<PawnIoSetupResult>>,
+    quit_daemon_on_exit: bool,
 }
 
 impl RustyEditorApp {
-    fn new(shared: Arc<SharedAppState>) -> Self {
+    fn new(client: IpcClient, snapshot: EditorSnapshot) -> Self {
+        let cfg = snapshot.config.clone();
         Self {
-            shared,
+            client,
+            config_service: ConfigService::new(None),
+            snapshot,
+            cfg,
+            last_poll: Instant::now(),
             tab: ActiveTab::Screens,
             selected_screen_idx: 0,
             sensor_filter: String::new(),
@@ -91,47 +89,92 @@ impl RustyEditorApp {
             pill_texture: None,
             pill_renderer: PillRenderer::new(),
             status_toast: None,
-            is_admin: windows_sys::is_running_as_administrator(),
-            pawnio_installed: TelemetryService::is_pawnio_installed(),
-            pawnio_bundled: windows_sys::is_pawnio_bundled(),
+            pawnio_rx: None,
+            quit_daemon_on_exit: false,
         }
     }
 
-    fn save_config(&self, cfg: &AppConfig) {
-        self.shared.scheduler.update_config(cfg.clone());
-        let _ = self.shared.config_service.save(cfg);
+    fn save_config(&mut self, reset_pill_position: bool) {
+        ConfigService::normalize(&mut self.cfg);
+        let _ = self.client.call(IpcCommand::SaveConfig {
+            config: Box::new(self.cfg.clone()),
+            reset_pill_position,
+        });
+    }
+
+    fn refresh_snapshot(&mut self, ctx: &egui::Context) {
+        match self.client.call(IpcCommand::GetState) {
+            Ok(IpcResponse::State(snap)) => {
+                if snap.daemon_quitting {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                if snap.focus_requested {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                // Sync externally mutated pill flags (from tray / pill drag)
+                self.cfg.pill_widget.enabled = snap.config.pill_widget.enabled;
+                self.cfg.pill_widget.lock_position = snap.config.pill_widget.lock_position;
+                self.cfg.pill_widget.click_through = snap.config.pill_widget.click_through;
+                self.cfg.pill_widget.pos_x = snap.config.pill_widget.pos_x;
+                self.cfg.pill_widget.pos_y = snap.config.pill_widget.pos_y;
+                self.snapshot = *snap;
+            }
+            Err(_) => {
+                // Daemon exited — close editor cleanly.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            _ => {}
+        }
+        self.last_poll = Instant::now();
+    }
+}
+
+impl Drop for RustyEditorApp {
+    fn drop(&mut self) {
+        if self.quit_daemon_on_exit || !self.cfg.minimize_to_tray_on_close {
+            let _ = self.client.call(IpcCommand::RequestQuit);
+        }
     }
 }
 
 impl eframe::App for RustyEditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.shared.quit_requested.load(Ordering::Relaxed) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            return;
+        ctx.request_repaint_after(Duration::from_millis(350));
+
+        if self.last_poll.elapsed() >= Duration::from_millis(350) {
+            self.refresh_snapshot(ctx);
         }
 
-        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        // Check async PawnIO installer worker completion without blocking UI
+        if let Some(rx) = &self.pawnio_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.pawnio_rx = None;
+            match res {
+                PawnIoSetupResult::Installed => {
+                    let _ = self.client.call(IpcCommand::ReloadPawnIoDriver);
+                    self.snapshot.pawnio_installed = true;
+                    self.status_toast =
+                        Some("PawnIO driver installed and reloaded live".to_string());
+                }
+                PawnIoSetupResult::RestartRequired => {
+                    self.snapshot.pawnio_installed = true;
+                    self.status_toast = Some(
+                        "PawnIO installed — please restart Windows to activate CPU sensors"
+                            .to_string(),
+                    );
+                }
+                PawnIoSetupResult::NotInstalled => {
+                    self.status_toast =
+                        Some("PawnIO installation was cancelled or did not complete".to_string());
+                }
+            }
+        }
 
-        let mut cfg = self
-            .shared
-            .config
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         let mut cfg_dirty = false;
-
-        let last_frame = self
-            .shared
-            .last_frame
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let peripherals = self
-            .shared
-            .peripherals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let mut reset_pill_pos = false;
 
         // Top bar: brand, GameSense status, live OLED preview & playback controls
         egui::TopBottomPanel::top("top_header").show(ctx, |ui| {
@@ -145,65 +188,85 @@ impl eframe::App for RustyEditorApp {
                 );
                 ui.separator();
 
-                let gs = self.shared.scheduler.gamesense().status();
-                let (dot_color, label) = match gs.state {
-                    GameSenseConnectionState::Connected => (
+                let (dot_color, label) = match self.snapshot.gamesense_state.as_str() {
+                    "Connected" => (
                         Color32::from_rgb(76, 217, 130),
                         Localizer::get("Connection_Connected"),
                     ),
-                    GameSenseConnectionState::Connecting => (
+                    "Connecting" => (
                         Color32::from_rgb(255, 193, 7),
                         Localizer::get("Connection_Connecting"),
                     ),
-                    GameSenseConnectionState::Error => (
+                    "Error" => (
                         Color32::from_rgb(245, 86, 86),
-                        gs.last_error
+                        self.snapshot
+                            .gamesense_error
+                            .clone()
                             .unwrap_or_else(|| Localizer::get("Connection_Error")),
                     ),
-                    GameSenseConnectionState::Disconnected => {
-                        (Color32::GRAY, Localizer::get("Connection_Disconnected"))
-                    }
+                    _ => (Color32::GRAY, Localizer::get("Connection_Disconnected")),
                 };
                 ui.colored_label(dot_color, format!("● {label}"));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("⏭").clicked() {
-                        self.shared.scheduler.next_screen();
+                        let _ = self.client.call(IpcCommand::NextScreen);
                     }
-                    let paused = self.shared.scheduler.is_paused();
-                    if ui.button(if paused { "▶" } else { "⏸" }).clicked() {
-                        self.shared.scheduler.toggle_pause();
+                    if ui
+                        .button(if self.snapshot.is_paused {
+                            "▶"
+                        } else {
+                            "⏸"
+                        })
+                        .clicked()
+                    {
+                        let _ = self.client.call(IpcCommand::TogglePause);
                     }
                     if ui.button("⏮").clicked() {
-                        self.shared.scheduler.previous_screen();
+                        let _ = self.client.call(IpcCommand::PrevScreen);
                     }
                 });
             });
 
             // Optional PawnIO / Administrator banner
-            if !self.pawnio_installed || !self.is_admin {
+            if !self.snapshot.pawnio_installed || !self.snapshot.is_admin {
                 ui.add_space(4.0);
                 egui::Frame::group(ui.style())
                     .fill(Color32::from_rgb(45, 32, 22))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if !self.pawnio_installed {
+                            if !self.snapshot.pawnio_installed {
                                 ui.label(Localizer::get("Driver_WarningText"));
-                                if self.pawnio_bundled {
-                                    if ui.button(Localizer::get("Driver_Install")).clicked() {
-                                        let _ = windows_sys::run_pawnio_setup();
-                                        self.pawnio_installed =
-                                            TelemetryService::is_pawnio_installed();
+                                if self.snapshot.pawnio_bundled {
+                                    let busy = self.pawnio_rx.is_some();
+                                    if ui
+                                        .add_enabled(
+                                            !busy,
+                                            egui::Button::new(if busy {
+                                                "Installing PawnIO...".to_string()
+                                            } else {
+                                                Localizer::get("Driver_Install")
+                                            }),
+                                        )
+                                        .clicked()
+                                    {
+                                        let (tx, rx) = mpsc::channel();
+                                        self.pawnio_rx = Some(rx);
+                                        std::thread::spawn(move || {
+                                            let res = windows_sys::run_pawnio_setup();
+                                            let _ = tx.send(res);
+                                        });
                                     }
                                 } else if ui.button(Localizer::get("Driver_OpenSite")).clicked() {
                                     windows_sys::open_url(windows_sys::PAWNIO_WEBSITE);
                                 }
-                            } else if !self.is_admin {
+                            } else if !self.snapshot.is_admin {
                                 ui.label(Localizer::get("Admin_WarningText"));
                                 if ui.button(Localizer::get("Admin_Restart")).clicked()
                                     && windows_sys::restart_as_administrator()
                                 {
-                                    self.shared.quit_requested.store(true, Ordering::Relaxed);
+                                    self.quit_daemon_on_exit = true;
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
                             }
                         });
@@ -211,13 +274,15 @@ impl eframe::App for RustyEditorApp {
             }
 
             // Live 1:1 OLED Preview
-            if let Some(frame) = &last_frame {
+            if self.snapshot.oled_width > 0 && self.snapshot.oled_height > 0 {
                 ui.add_space(6.0);
-                let rgba = frame
-                    .canvas
-                    .to_rgba8([255, 255, 255, 255], [10, 13, 18, 255]);
+                let rgba = unpack_oled_bitmap_to_rgba(
+                    self.snapshot.oled_width,
+                    self.snapshot.oled_height,
+                    &self.snapshot.oled_packed_bytes,
+                );
                 let img = ColorImage::from_rgba_unmultiplied(
-                    [frame.canvas.width, frame.canvas.height],
+                    [self.snapshot.oled_width, self.snapshot.oled_height],
                     &rgba,
                 );
                 let tex = self.oled_texture.get_or_insert_with(|| {
@@ -231,21 +296,16 @@ impl eframe::App for RustyEditorApp {
                         .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(255, 90, 31)))
                         .show(ui, |ui| {
                             let sz = egui::vec2(
-                                frame.canvas.width as f32 * 2.5,
-                                frame.canvas.height as f32 * 2.5,
+                                self.snapshot.oled_width as f32 * 2.5,
+                                self.snapshot.oled_height as f32 * 2.5,
                             );
                             ui.image((tex.id(), sz));
                         });
                     ui.vertical(|ui| {
-                        let screen_name = frame
-                            .active_screen
-                            .as_ref()
-                            .map(|s| s.name.as_str())
-                            .unwrap_or("--");
-                        ui.label(RichText::new(screen_name).strong());
+                        ui.label(RichText::new(&self.snapshot.active_screen_name).strong());
                         ui.label(format!(
                             "{} | {:.0}s",
-                            frame.device_spec.display_name, frame.seconds_remaining
+                            self.snapshot.device_display_name, self.snapshot.seconds_remaining
                         ));
                         if let Some(toast) = &self.status_toast {
                             ui.colored_label(Color32::from_rgb(76, 217, 130), toast);
@@ -290,37 +350,64 @@ impl eframe::App for RustyEditorApp {
             ui.add_space(4.0);
         });
 
+        let mut cfg = self.cfg.clone();
+        let peripherals = self.snapshot.peripherals.clone();
+        let gpu_devices = self.snapshot.gpu_devices.clone();
+        let all_sensors = self.snapshot.all_sensors.clone();
+        let cpu_temp_c = self.snapshot.cpu_temp_c;
+        let gpu_temp_c = self.snapshot.gpu_temp_c;
+
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                 ActiveTab::Screens => {
                     self.render_screens_tab(ui, &mut cfg, &mut cfg_dirty);
                 }
                 ActiveTab::PillWidget => {
-                    self.render_pill_tab(ctx, ui, &mut cfg, &peripherals, &mut cfg_dirty);
+                    self.render_pill_tab(
+                        ctx,
+                        ui,
+                        &mut cfg,
+                        &peripherals,
+                        &mut cfg_dirty,
+                        &mut reset_pill_pos,
+                    );
                 }
                 ActiveTab::Peripherals => {
                     self.render_peripherals_tab(ui, &mut cfg, &peripherals, &mut cfg_dirty);
                 }
                 ActiveTab::Alerts => {
-                    self.render_alerts_tab(ui, &mut cfg, &last_frame, &mut cfg_dirty);
+                    self.render_alerts_tab(ui, &mut cfg, cpu_temp_c, gpu_temp_c, &mut cfg_dirty);
                 }
                 ActiveTab::Sensors => {
-                    self.render_sensors_tab(ui, &last_frame);
+                    self.render_sensors_tab(ui, &all_sensors);
                 }
                 ActiveTab::Settings => {
-                    self.render_settings_tab(ui, &mut cfg, &last_frame, &mut cfg_dirty);
+                    self.render_settings_tab(ui, &mut cfg, &gpu_devices, &mut cfg_dirty);
                 }
             });
         });
 
         if cfg_dirty {
-            ConfigService::normalize(&mut cfg);
-            if let Ok(mut guard) = self.shared.config.lock() {
-                *guard = cfg.clone();
-            }
-            self.save_config(&cfg);
+            self.cfg = cfg;
+            self.save_config(reset_pill_pos);
         }
     }
+}
+
+fn unpack_oled_bitmap_to_rgba(width: usize, height: usize, packed: &[u8]) -> Vec<u8> {
+    let total = width * height;
+    let mut rgba = vec![0u8; total * 4];
+    for i in 0..total {
+        let byte = packed.get(i / 8).copied().unwrap_or(0);
+        let on = (byte & (1 << (7 - (i % 8)))) != 0;
+        let col = if on {
+            [255, 255, 255, 255]
+        } else {
+            [10, 13, 18, 255]
+        };
+        rgba[i * 4..i * 4 + 4].copy_from_slice(&col);
+    }
+    rgba
 }
 
 impl RustyEditorApp {
@@ -362,7 +449,7 @@ impl RustyEditorApp {
                     .add_filter("JSON", &["json"])
                     .set_file_name("rusty-engine-config.json")
                     .save_file()
-                && self.shared.config_service.export_to(cfg, &path).is_ok()
+                && self.config_service.export_to(cfg, &path).is_ok()
             {
                 self.status_toast = Some("Config exported".to_string());
             }
@@ -370,7 +457,7 @@ impl RustyEditorApp {
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("JSON", &["json"])
                     .pick_file()
-                && let Ok(imported) = self.shared.config_service.import_from(&path)
+                && let Ok(imported) = self.config_service.import_from(&path)
             {
                 *cfg = imported;
                 self.selected_screen_idx = 0;
@@ -394,7 +481,7 @@ impl RustyEditorApp {
                         .clicked()
                     {
                         self.selected_screen_idx = idx;
-                        self.shared.scheduler.select_screen_by_id(&sc.id);
+                        let _ = self.client.call(IpcCommand::SelectScreen(sc.id.clone()));
                     }
                     if ui.small_button("Dup").clicked() {
                         dup_idx = Some(idx);
@@ -555,6 +642,7 @@ impl RustyEditorApp {
         cfg: &mut AppConfig,
         peripherals: &[PeripheralState],
         dirty: &mut bool,
+        reset_pill_pos: &mut bool,
     ) {
         ui.heading(Localizer::get("Pill_Title"));
         ui.add_space(6.0);
@@ -564,7 +652,7 @@ impl RustyEditorApp {
             peripherals,
             &cfg.pill_widget,
             &cfg.peripherals,
-            cfg.battery_alert.default_threshold_percent,
+            &cfg.battery_alert,
             1.0,
         );
         let img = ColorImage::from_rgba_unmultiplied(
@@ -653,11 +741,15 @@ impl RustyEditorApp {
             *dirty |= ui
                 .selectable_value(&mut p.theme, PillTheme::Light, "Light")
                 .changed();
+            *dirty |= ui
+                .selectable_value(&mut p.theme, PillTheme::AutoWindows, "Auto (Windows)")
+                .changed();
         });
 
         if ui.button(Localizer::get("Pill_ResetPosition")).clicked() {
             p.pos_x = None;
             p.pos_y = None;
+            *reset_pill_pos = true;
             *dirty = true;
         }
     }
@@ -700,8 +792,9 @@ impl RustyEditorApp {
         if ui
             .button(Localizer::get("Peripherals_CopyReport"))
             .clicked()
+            && let Ok(IpcResponse::DiagnosticReport(report)) =
+                self.client.call(IpcCommand::GetDiagnosticReport)
         {
-            let report = self.shared.peripheral_manager.generate_diagnostic_report();
             ui.ctx().copy_text(report);
             self.status_toast = Some("Diagnostic report copied to clipboard".to_string());
         }
@@ -746,16 +839,24 @@ impl RustyEditorApp {
                             }
                             *dirty = true;
                         }
-                        let alias = cfg
+                        let mut alias_buf = cfg
                             .peripherals
                             .device_aliases
-                            .entry(dev.id.clone())
-                            .or_default();
+                            .get(&dev.id)
+                            .cloned()
+                            .unwrap_or_default();
                         ui.label("Alias:");
                         if ui
-                            .add(egui::TextEdit::singleline(alias).desired_width(100.0))
+                            .add(egui::TextEdit::singleline(&mut alias_buf).desired_width(100.0))
                             .changed()
                         {
+                            if alias_buf.trim().is_empty() {
+                                cfg.peripherals.device_aliases.remove(&dev.id);
+                            } else {
+                                cfg.peripherals
+                                    .device_aliases
+                                    .insert(dev.id.clone(), alias_buf);
+                            }
                             *dirty = true;
                         }
                     });
@@ -768,7 +869,8 @@ impl RustyEditorApp {
         &mut self,
         ui: &mut egui::Ui,
         cfg: &mut AppConfig,
-        last_frame: &Option<RenderedFrame>,
+        cpu_temp_c: Option<f32>,
+        gpu_temp_c: Option<f32>,
         dirty: &mut bool,
     ) {
         ui.heading(Localizer::get("Alerts_Title"));
@@ -809,16 +911,16 @@ impl RustyEditorApp {
             )
             .changed();
 
-        if let Some(frame) = last_frame {
-            ui.label(format!(
-                "CPU: {:?}°C | GPU: {:?}°C",
-                frame.snapshot.cpu_temp_c, frame.snapshot.gpu_temp_c
-            ));
-        }
+        let cpu_str = cpu_temp_c
+            .map(|t| format!("{t:.1}°C"))
+            .unwrap_or_else(|| "--".to_string());
+        let gpu_str = gpu_temp_c
+            .map(|t| format!("{t:.1}°C"))
+            .unwrap_or_else(|| "--".to_string());
+        ui.label(format!("CPU: {cpu_str} | GPU: {gpu_str}"));
+
         if ui.button(Localizer::get("Alerts_Test")).clicked() {
-            self.shared
-                .scheduler
-                .trigger_test_alert(ChronoDuration::seconds(5));
+            let _ = self.client.call(IpcCommand::TriggerTestAlert);
         }
 
         ui.separator();
@@ -837,55 +939,57 @@ impl RustyEditorApp {
             .changed();
     }
 
-    fn render_sensors_tab(&mut self, ui: &mut egui::Ui, last_frame: &Option<RenderedFrame>) {
+    fn render_sensors_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        all_sensors: &[rusty_engine_core::models::SensorInfo],
+    ) {
         ui.horizontal(|ui| {
             ui.label("Filter:");
             ui.text_edit_singleline(&mut self.sensor_filter);
         });
         ui.separator();
         let needle = self.sensor_filter.to_ascii_lowercase();
-        if let Some(frame) = last_frame {
-            egui::Grid::new("sensors_grid")
-                .striped(true)
-                .num_columns(5)
-                .show(ui, |ui| {
-                    ui.strong("Component");
-                    ui.strong("Sensor");
-                    ui.strong("Type");
-                    ui.strong("Value");
-                    ui.strong("Identifier");
-                    ui.end_row();
-                    for s in &frame.snapshot.all_sensors {
-                        if !needle.is_empty()
-                            && !s.hardware_name.to_ascii_lowercase().contains(&needle)
-                            && !s.sensor_name.to_ascii_lowercase().contains(&needle)
-                            && !s.identifier.to_ascii_lowercase().contains(&needle)
-                        {
-                            continue;
-                        }
-                        ui.label(&s.hardware_name);
-                        ui.label(&s.sensor_name);
-                        ui.label(&s.sensor_type);
-                        let val_str = s
-                            .value
-                            .map(|v| format!("{v:.1} {}", s.unit))
-                            .unwrap_or_else(|| "--".to_string());
-                        ui.label(val_str);
-                        if ui.small_button(&s.identifier).clicked() {
-                            ui.ctx().copy_text(s.identifier.clone());
-                            self.status_toast = Some(format!("Copied {}", s.identifier));
-                        }
-                        ui.end_row();
+        egui::Grid::new("sensors_grid")
+            .striped(true)
+            .num_columns(5)
+            .show(ui, |ui| {
+                ui.strong("Component");
+                ui.strong("Sensor");
+                ui.strong("Type");
+                ui.strong("Value");
+                ui.strong("Identifier");
+                ui.end_row();
+                for s in all_sensors {
+                    if !needle.is_empty()
+                        && !s.hardware_name.to_ascii_lowercase().contains(&needle)
+                        && !s.sensor_name.to_ascii_lowercase().contains(&needle)
+                        && !s.identifier.to_ascii_lowercase().contains(&needle)
+                    {
+                        continue;
                     }
-                });
-        }
+                    ui.label(&s.hardware_name);
+                    ui.label(&s.sensor_name);
+                    ui.label(&s.sensor_type);
+                    let val_str = s
+                        .value
+                        .map(|v| format!("{v:.1} {}", s.unit))
+                        .unwrap_or_else(|| "--".to_string());
+                    ui.label(val_str);
+                    if ui.small_button(&s.identifier).clicked() {
+                        ui.ctx().copy_text(s.identifier.clone());
+                        self.status_toast = Some(format!("Copied {}", s.identifier));
+                    }
+                    ui.end_row();
+                }
+            });
     }
 
     fn render_settings_tab(
         &mut self,
         ui: &mut egui::Ui,
         cfg: &mut AppConfig,
-        last_frame: &Option<RenderedFrame>,
+        gpu_devices: &[String],
         dirty: &mut bool,
     ) {
         let active_lang = AppLanguage::resolve(cfg.language.as_deref());
@@ -973,7 +1077,7 @@ impl RustyEditorApp {
                 .changed();
         });
 
-        if let Some(frame) = last_frame {
+        if !gpu_devices.is_empty() {
             egui::ComboBox::from_label("GPU")
                 .selected_text(
                     cfg.selected_gpu_name
@@ -988,7 +1092,7 @@ impl RustyEditorApp {
                         cfg.selected_gpu_name = None;
                         *dirty = true;
                     }
-                    for g in &frame.snapshot.gpu_devices {
+                    for g in gpu_devices {
                         if ui
                             .selectable_label(cfg.selected_gpu_name.as_deref() == Some(g), g)
                             .clicked()
@@ -1009,10 +1113,19 @@ impl RustyEditorApp {
             .changed()
         {
             if cfg.start_with_windows && cfg.start_with_windows_elevated {
-                let _ = windows_sys::set_elevated_startup_enabled(false);
-                cfg.start_with_windows_elevated = false;
+                match windows_sys::set_elevated_startup_enabled(false) {
+                    Ok(()) => {
+                        cfg.start_with_windows_elevated = false;
+                        windows_sys::set_startup_enabled(true);
+                    }
+                    Err(err) => {
+                        cfg.start_with_windows = false;
+                        self.status_toast = Some(err);
+                    }
+                }
+            } else {
+                windows_sys::set_startup_enabled(cfg.start_with_windows);
             }
-            windows_sys::set_startup_enabled(cfg.start_with_windows);
             *dirty = true;
         }
         if ui

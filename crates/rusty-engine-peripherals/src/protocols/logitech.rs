@@ -105,29 +105,53 @@ fn hidpp_exchange(
     handle.write_output(msg).ok()?;
     let mut buf = [0u8; 20];
     for _ in 0..4 {
-        let Ok(n) = handle.read_input(&mut buf, Duration::from_millis(120)) else {
+        let Ok(n) = handle.read_input(&mut buf, Duration::from_millis(80)) else {
             break;
         };
-        if n >= 7
-            && matches!(buf[0], HIDPP_SHORT_REPORT | HIDPP_LONG_REPORT)
-            && buf[1] == dev_idx
-            && buf[2] == feat_idx
-        {
-            return Some(buf[..n].to_vec());
+        if n >= 7 && matches!(buf[0], HIDPP_SHORT_REPORT | HIDPP_LONG_REPORT) && buf[1] == dev_idx {
+            // HID++ 1.0 (0x8F) or HID++ 2.0 (0xFF) error frame (e.g. empty receiver slot / sleeping device): bail immediately.
+            if buf[2] == 0xFF || buf[2] == 0x8F {
+                return None;
+            }
+            if buf[2] == feat_idx {
+                return Some(buf[..n].to_vec());
+            }
         }
     }
     None
 }
 
-fn resolve_feature_index(handle: &mut dyn HidHandle, dev_idx: u8, feature_id: u16) -> Option<u8> {
-    let mut msg = [0u8; 7];
-    msg[0] = HIDPP_SHORT_REPORT;
+fn build_hidpp_msg(
+    use_long: bool,
+    dev_idx: u8,
+    feat_idx: u8,
+    func_sw: u8,
+    p0: u8,
+    p1: u8,
+) -> Vec<u8> {
+    let (report_id, len) = if use_long {
+        (HIDPP_LONG_REPORT, 20)
+    } else {
+        (HIDPP_SHORT_REPORT, 7)
+    };
+    let mut msg = vec![0u8; len];
+    msg[0] = report_id;
     msg[1] = dev_idx;
-    msg[2] = FEAT_ROOT as u8;
-    msg[3] = SW_ID; // function 0: getFeature
+    msg[2] = feat_idx;
+    msg[3] = func_sw;
+    msg[4] = p0;
+    msg[5] = p1;
+    msg
+}
+
+fn resolve_feature_index(
+    handle: &mut dyn HidHandle,
+    use_long: bool,
+    dev_idx: u8,
+    feature_id: u16,
+) -> Option<u8> {
     let [hi, lo] = feature_id.to_be_bytes();
-    msg[4] = hi;
-    msg[5] = lo;
+    let msg = build_hidpp_msg(use_long, dev_idx, FEAT_ROOT as u8, SW_ID, hi, lo);
     let reply = hidpp_exchange(handle, &msg, dev_idx, 0x00)?;
     let idx = reply.get(4).copied()?;
     if idx == 0 { None } else { Some(idx) }
@@ -153,6 +177,7 @@ pub fn poll_logitech_devices(
         if !matches!(dev.usage, 0x0001 | 0x0002) {
             continue;
         }
+        let use_long = dev.usage == 0x0002 || dev.output_report_len >= 20;
         let Ok(mut handle) = transport.open(&dev.path, true) else {
             continue;
         };
@@ -167,26 +192,23 @@ pub fn poll_logitech_devices(
 
         for &dev_idx in indices {
             let (feat_id, feat_idx) = if let Some(idx) =
-                resolve_feature_index(handle.as_mut(), dev_idx, FEAT_UNIFIED_BATTERY)
+                resolve_feature_index(handle.as_mut(), use_long, dev_idx, FEAT_UNIFIED_BATTERY)
             {
                 (FEAT_UNIFIED_BATTERY, idx)
             } else if let Some(idx) =
-                resolve_feature_index(handle.as_mut(), dev_idx, FEAT_BATTERY_STATUS)
+                resolve_feature_index(handle.as_mut(), use_long, dev_idx, FEAT_BATTERY_STATUS)
             {
                 (FEAT_BATTERY_STATUS, idx)
             } else {
                 continue;
             };
 
-            let mut query = [0u8; 7];
-            query[0] = HIDPP_SHORT_REPORT;
-            query[1] = dev_idx;
-            query[2] = feat_idx;
-            query[3] = if feat_id == FEAT_UNIFIED_BATTERY {
+            let func = if feat_id == FEAT_UNIFIED_BATTERY {
                 0x10 | SW_ID // get_status = function 1
             } else {
                 SW_ID // getBatteryLevelStatus = function 0
             };
+            let query = build_hidpp_msg(use_long, dev_idx, feat_idx, func, 0, 0);
 
             let Some(reply) = hidpp_exchange(handle.as_mut(), &query, dev_idx, feat_idx) else {
                 continue;
@@ -196,16 +218,13 @@ pub fn poll_logitech_devices(
             };
 
             // Optional live DPI read for Logitech mice via HID++ 0x2201 Adjustable DPI
-            let dpi_val = resolve_feature_index(handle.as_mut(), dev_idx, FEAT_ADJUSTABLE_DPI)
-                .and_then(|dpi_idx| {
-                    let mut q = [0u8; 7];
-                    q[0] = HIDPP_SHORT_REPORT;
-                    q[1] = dev_idx;
-                    q[2] = dpi_idx;
-                    q[3] = 0x10 | SW_ID; // getSensorDpi = function 1
-                    let r = hidpp_exchange(handle.as_mut(), &q, dev_idx, dpi_idx)?;
-                    parse_hidpp_dpi_reply(&r)
-                });
+            let dpi_val =
+                resolve_feature_index(handle.as_mut(), use_long, dev_idx, FEAT_ADJUSTABLE_DPI)
+                    .and_then(|dpi_idx| {
+                        let q = build_hidpp_msg(use_long, dev_idx, dpi_idx, 0x10 | SW_ID, 0, 0);
+                        let r = hidpp_exchange(handle.as_mut(), &q, dev_idx, dpi_idx)?;
+                        parse_hidpp_dpi_reply(&r)
+                    });
 
             let base_name = dev
                 .product_string

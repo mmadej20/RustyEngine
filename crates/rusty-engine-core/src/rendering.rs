@@ -1,6 +1,6 @@
 use crate::hardware::{MetricFormatter, MetricHistoryStore};
 use crate::models::{
-    AlertStatus, AppConfig, HardwareSnapshot, LayoutTemplate, MetricCatalog, MetricType,
+    AlertKind, AlertStatus, AppConfig, HardwareSnapshot, LayoutTemplate, MetricCatalog, MetricType,
     OledDeviceSpec, PixelIconType, ScreenConfig, SparklineStyle, TemperatureUnit,
 };
 
@@ -644,6 +644,9 @@ impl OledRenderer {
     }
 
     pub fn format_alert_detail(alert: &AlertStatus, unit: TemperatureUnit) -> String {
+        if alert.kind == AlertKind::LowBattery {
+            return alert.detail.clone();
+        }
         if unit == TemperatureUnit::Fahrenheit {
             let temp_f = alert.current_temp_c * 9.0 / 5.0 + 32.0;
             let thr_f = alert.threshold_c * 9.0 / 5.0 + 32.0;

@@ -577,6 +577,14 @@ fn new_screen_id() -> String {
     Uuid::new_v4().simple().to_string()
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -617,15 +625,15 @@ pub struct AppConfig {
     /// Uses Windows Task Scheduler (`ONLOGON`, `HighestAvailable`) to launch elevated without a UAC prompt.
     #[serde(default)]
     pub start_with_windows_elevated: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub temperature_alert: TemperatureAlertConfig,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub battery_alert: BatteryAlertConfig,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub peripherals: PeripheralsConfig,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub pill_widget: PillWidgetConfig,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub screens: Vec<ScreenConfig>,
 }
 
@@ -799,6 +807,15 @@ impl Default for BatteryAlertConfig {
     }
 }
 
+impl BatteryAlertConfig {
+    pub fn threshold_for(&self, device_id: &str) -> u8 {
+        self.per_device_thresholds
+            .get(device_id)
+            .copied()
+            .unwrap_or(self.default_threshold_percent)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeripheralsConfig {
@@ -916,6 +933,7 @@ pub enum AlertKind {
     CpuAndGpu,
     Cpu,
     Gpu,
+    LowBattery,
     Test,
 }
 
@@ -1116,6 +1134,36 @@ impl HardwareSnapshot {
             };
         }
 
+        AlertStatus::default()
+    }
+
+    pub fn evaluate_battery_alert(&self, cfg: &BatteryAlertConfig) -> AlertStatus {
+        if !cfg.enabled {
+            return AlertStatus::default();
+        }
+        let mut lowest: Option<(&PeripheralState, u8, u8)> = None;
+        for dev in &self.peripherals {
+            if dev.status == crate::peripherals::DeviceStatus::Offline || dev.is_charging() {
+                continue;
+            }
+            let Some(pct) = dev.effective_battery_percent() else {
+                continue;
+            };
+            let thr = cfg.threshold_for(&dev.id);
+            if pct <= thr && lowest.is_none_or(|(_, lp, _)| pct < lp) {
+                lowest = Some((dev, pct, thr));
+            }
+        }
+        if let Some((dev, pct, thr)) = lowest {
+            return AlertStatus {
+                is_active: true,
+                title: "LOW BATTERY!".to_string(),
+                detail: format!("{} {pct}% (<={thr}%)", dev.kind.short_label()),
+                current_temp_c: f64::from(pct),
+                threshold_c: f64::from(thr),
+                kind: AlertKind::LowBattery,
+            };
+        }
         AlertStatus::default()
     }
 }

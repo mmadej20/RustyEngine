@@ -193,9 +193,9 @@ pub fn poll_windows_bluetooth_pnp() -> Vec<PeripheralState> {
                 continue;
             }
 
-            // 2. Verify device is actively connected (prevents showing stale Windows BT battery cache!)
+            // 2. Verify device is actively connected (fail closed so stale Windows BT cache is never shown!)
             let mut conn_buf = [0u8; 4];
-            if SetupDiGetDevicePropertyW(
+            let is_connected = SetupDiGetDevicePropertyW(
                 dev_info,
                 &data,
                 &DEVPKEY_DEVICE_IS_CONNECTED,
@@ -205,8 +205,8 @@ pub fn poll_windows_bluetooth_pnp() -> Vec<PeripheralState> {
                 0,
             )
             .is_ok()
-                && conn_buf[0] == 0
-            {
+                && conn_buf[0] != 0;
+            if !is_connected {
                 continue;
             }
 
@@ -309,6 +309,7 @@ pub fn poll_windows_bluetooth_pnp() -> Vec<PeripheralState> {
 
 /// Polls Bluetooth LE GATT Battery Service (UUID 0x180F / Characteristic 0x2A19) for BLE keyboards
 /// (including ZMK split keyboards with multiple Battery Service instances), BLE mice, and BLE gamepads.
+/// Explicitly closes all GATT service and device handles immediately after reading to prevent BLE radio battery drain.
 #[cfg(windows)]
 pub fn poll_windows_ble_gatt_battery(existing_names: &[String]) -> Vec<PeripheralState> {
     use rusty_engine_core::peripherals::BatteryPart;
@@ -355,47 +356,43 @@ pub fn poll_windows_ble_gatt_battery(existing_names: &[String]) -> Vec<Periphera
         let Ok(le_dev) = BluetoothLEDevice::FromIdAsync(&dev_id).and_then(|o| o.get()) else {
             continue;
         };
-        let Ok(svc_res) = le_dev
-            .GetGattServicesForUuidWithCacheModeAsync(bas_uuid, BluetoothCacheMode::Uncached)
-            .and_then(|o| o.get())
-        else {
-            continue;
-        };
-        if svc_res.Status().ok() != Some(GattCommunicationStatus::Success) {
-            continue;
-        }
-        let Ok(services) = svc_res.Services() else {
-            continue;
-        };
 
         let mut levels = Vec::new();
-        for svc in services {
-            let Ok(chars_res) = svc
-                .GetCharacteristicsForUuidWithCacheModeAsync(
-                    level_uuid,
-                    BluetoothCacheMode::Uncached,
-                )
-                .and_then(|o| o.get())
-            else {
-                continue;
-            };
-            let Ok(chars) = chars_res.Characteristics() else {
-                continue;
-            };
-            for ch in chars {
-                if let Ok(val_res) = ch
-                    .ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)
+        if let Ok(svc_res) = le_dev
+            .GetGattServicesForUuidWithCacheModeAsync(bas_uuid, BluetoothCacheMode::Uncached)
+            .and_then(|o| o.get())
+            && svc_res.Status().ok() == Some(GattCommunicationStatus::Success)
+            && let Ok(services) = svc_res.Services()
+        {
+            for svc in services {
+                if let Ok(chars_res) = svc
+                    .GetCharacteristicsForUuidWithCacheModeAsync(
+                        level_uuid,
+                        BluetoothCacheMode::Uncached,
+                    )
                     .and_then(|o| o.get())
-                    && val_res.Status().ok() == Some(GattCommunicationStatus::Success)
-                    && let Ok(buf) = val_res.Value()
-                    && let Ok(reader) = DataReader::FromBuffer(&buf)
-                    && let Ok(byte) = reader.ReadByte()
-                    && byte <= 100
+                    && let Ok(chars) = chars_res.Characteristics()
                 {
-                    levels.push(byte);
+                    for ch in chars {
+                        if let Ok(val_res) = ch
+                            .ReadValueWithCacheModeAsync(BluetoothCacheMode::Uncached)
+                            .and_then(|o| o.get())
+                            && val_res.Status().ok() == Some(GattCommunicationStatus::Success)
+                            && let Ok(buf) = val_res.Value()
+                            && let Ok(reader) = DataReader::FromBuffer(&buf)
+                            && let Ok(byte) = reader.ReadByte()
+                            && byte <= 100
+                        {
+                            levels.push(byte);
+                        }
+                    }
                 }
+                // Release GATT service handle immediately so the BLE peripheral can return to low-power mode.
+                let _ = svc.Close();
             }
         }
+        // Release BluetoothLEDevice reference immediately.
+        let _ = le_dev.Close();
 
         if levels.is_empty() {
             continue;
