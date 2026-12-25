@@ -8,6 +8,7 @@ use rusty_engine_core::peripherals::PeripheralState;
 use rusty_engine_core::scheduler::SnapshotProvider;
 use sysinfo::{Disks, Networks, System};
 
+use crate::cpu_load::CpuLoadSampler;
 use crate::hwinfo_shm;
 use crate::nvml::{NvidiaGpuReading, NvmlReader};
 use crate::pawnio::{self, PawnIoClient};
@@ -15,6 +16,8 @@ use crate::windows_native;
 
 pub struct TelemetryService {
     sys: Mutex<System>,
+    cpu_sampler: CpuLoadSampler,
+    cpu_brand: String,
     networks: Mutex<Networks>,
     disks: Mutex<Disks>,
     last_net_sample: Mutex<Instant>,
@@ -25,9 +28,23 @@ pub struct TelemetryService {
 
 impl TelemetryService {
     pub fn new(peripherals_source: Arc<Mutex<Vec<PeripheralState>>>) -> Self {
-        let mut sys = System::new_all();
-        sys.refresh_cpu_all();
+        let mut sys = System::new();
         sys.refresh_memory();
+        let cpu_brand = windows_native::read_cpu_brand().unwrap_or_else(|| {
+            #[cfg(not(windows))]
+            {
+                sys.refresh_cpu_frequency();
+                sys.cpus()
+                    .first()
+                    .map(|c| c.brand().trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "CPU".to_string())
+            }
+            #[cfg(windows)]
+            {
+                "CPU".to_string()
+            }
+        });
         let networks = Networks::new_with_refreshed_list();
         let disks = Disks::new_with_refreshed_list();
         let nvml = NvmlReader::try_new();
@@ -35,6 +52,8 @@ impl TelemetryService {
 
         Self {
             sys: Mutex::new(sys),
+            cpu_sampler: CpuLoadSampler::new(),
+            cpu_brand,
             networks: Mutex::new(networks),
             disks: Mutex::new(disks),
             last_net_sample: Mutex::new(Instant::now()),
@@ -57,24 +76,30 @@ impl TelemetryService {
     pub fn capture(&self, config: &AppConfig) -> HardwareSnapshot {
         let mut all_sensors: Vec<SensorInfo> = Vec::with_capacity(64);
 
-        // 1. CPU Load, Frequency, RAM via sysinfo (low overhead, no admin needed)
-        let (cpu_load, cpu_clock_sysinfo, ram_percent, ram_used_gb, ram_avail_gb, cpu_brand) = {
+        // 1. CPU Load (GetSystemTimes), Frequency (CallNtPowerInformation on Windows — zero PDH!),
+        //    and RAM via sysinfo (low overhead, no admin needed).
+        let cpu_load = self.cpu_sampler.sample();
+        let cpu_brand = self.cpu_brand.clone();
+        let (cpu_clock_fallback, ram_percent, ram_used_gb, ram_avail_gb) = {
             let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
-            sys.refresh_cpu_usage();
-            sys.refresh_cpu_frequency();
             sys.refresh_memory();
 
-            let load = sys.global_cpu_usage();
-            let freqs: Vec<f32> = sys
-                .cpus()
-                .iter()
-                .map(|c| c.frequency() as f32)
-                .filter(|&f| f > 100.0)
-                .collect();
-            let avg_clock = if freqs.is_empty() {
-                None
-            } else {
-                Some(freqs.iter().sum::<f32>() / freqs.len() as f32)
+            #[cfg(windows)]
+            let avg_clock = windows_native::read_cpu_avg_frequency_mhz();
+            #[cfg(not(windows))]
+            let avg_clock = {
+                sys.refresh_cpu_frequency();
+                let freqs: Vec<f32> = sys
+                    .cpus()
+                    .iter()
+                    .map(|c| c.frequency() as f32)
+                    .filter(|&f| f > 100.0)
+                    .collect();
+                if freqs.is_empty() {
+                    None
+                } else {
+                    Some(freqs.iter().sum::<f32>() / freqs.len() as f32)
+                }
             };
 
             let total_bytes = sys.total_memory() as f64;
@@ -86,19 +111,12 @@ impl TelemetryService {
             } else {
                 None
             };
-            let brand = sys
-                .cpus()
-                .first()
-                .map(|c| c.brand().trim().to_string())
-                .unwrap_or_else(|| "CPU".to_string());
 
             (
-                Some(load),
                 avg_clock,
                 pct,
                 Some((used_bytes / gb) as f32),
                 Some((avail_bytes / gb) as f32),
-                brand,
             )
         };
 
@@ -117,7 +135,7 @@ impl TelemetryService {
         let cpu_power_watts = pawn_reading
             .package_power_watts
             .or_else(|| hwinfo.as_ref().and_then(|h| h.cpu_power_watts));
-        let cpu_clock_mhz = pawn_reading.clock_mhz.or(cpu_clock_sysinfo);
+        let cpu_clock_mhz = pawn_reading.clock_mhz.or(cpu_clock_fallback);
         let motherboard_temp_c = hwinfo.as_ref().and_then(|h| h.motherboard_temp_c);
         let primary_fan_rpm = hwinfo.as_ref().and_then(|h| h.primary_fan_rpm);
 

@@ -363,10 +363,17 @@ impl ConfigService {
         let json = serde_json::to_string_pretty(&normalized)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         let mut tmp_os = self.config_file_path.clone().into_os_string();
-        tmp_os.push(".tmp");
+        tmp_os.push(format!(".tmp.{}", uuid::Uuid::new_v4().simple()));
         let tmp_path = PathBuf::from(tmp_os);
-        fs::write(&tmp_path, json)?;
-        fs::rename(&tmp_path, &self.config_file_path)
+        if let Err(err) = fs::write(&tmp_path, json) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_path, &self.config_file_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn export_to(&self, config: &AppConfig, destination: &Path) -> std::io::Result<()> {

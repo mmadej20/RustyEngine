@@ -3,7 +3,7 @@
 ; optional autostart, optional official PawnIO driver install, and clean upgrades.
 
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #define AppVersion "2.0.1"
 #endif
 
 #ifndef StageDir

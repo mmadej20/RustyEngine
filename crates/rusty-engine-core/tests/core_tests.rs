@@ -24,6 +24,8 @@ fn locales_have_full_key_parity_across_en_pl_uk() {
     let uk = Localizer::map_for(AppLanguage::Uk);
 
     assert!(en.len() >= 230);
+    assert_eq!(en.len(), pl.len(), "PL locale has extra or missing keys");
+    assert_eq!(en.len(), uk.len(), "UK locale has extra or missing keys");
     for key in en.keys() {
         assert!(pl.contains_key(key), "Missing PL key: {key}");
         assert!(uk.contains_key(key), "Missing UK key: {key}");
@@ -373,9 +375,13 @@ fn config_handles_explicit_json_nulls_and_backs_up_corrupt_files() {
     let bak_path = dir.join("config.json.corrupt.bak");
     assert!(bak_path.exists());
 
-    // 3. Atomic save leaves no leftover .tmp file
+    // 3. Atomic save leaves no leftover .tmp* file
     svc.save(&recovered).unwrap();
-    assert!(!dir.join("config.json.tmp").exists());
+    let has_tmp = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains(".tmp"));
+    assert!(!has_tmp, "leftover temporary file after atomic save");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -422,4 +428,109 @@ fn battery_alert_respects_charging_and_per_device_thresholds() {
     assert!(alert.is_active);
     assert_eq!(alert.kind, AlertKind::LowBattery);
     assert!(alert.detail.contains("18%"));
+}
+
+/// Guards against English-only UI: user-visible egui widgets in the editor must go through `Localizer`.
+#[test]
+fn editor_gui_has_no_hardcoded_visible_labels() {
+    let src = include_str!("../../rusty-engine-app/src/gui.rs");
+    let allowed = [
+        "GPU",
+        "Language / Język / Мова",
+        "X",
+        "RustyEngine",
+        "⏭",
+        "⏮",
+        "▶",
+        "⏸",
+        "°C",
+        "°F",
+        "KB/s & MB/s",
+        "Kbps & Mbps",
+    ];
+
+    // Collapse whitespace across lines so rustfmt multi-line calls like `ui.checkbox(\n &mut x,\n "Text")`
+    // are scanned just like single-line calls.
+    let collapsed: String = src.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    let direct_needles = [
+        ".label(\"",
+        ".label( \"",
+        ".button(\"",
+        ".button( \"",
+        ".small_button(\"",
+        ".heading(\"",
+        ".strong(\"",
+        "from_label(\"",
+        ".text(\"",
+        "RichText::new(\"",
+        "Button::new(\"",
+        "status_toast = Some(\"",
+    ];
+    let mut offenders = Vec::new();
+    for needle in direct_needles {
+        let mut rest = collapsed.as_str();
+        while let Some(pos) = rest.find(needle) {
+            let after = &rest[pos + needle.len()..];
+            if let Some(end) = after.find('"') {
+                let lit = &after[..end];
+                if lit.chars().any(char::is_alphabetic) && !allowed.contains(&lit) {
+                    offenders.push(format!("{needle}{lit:?}"));
+                }
+            }
+            rest = after;
+        }
+    }
+
+    // Check 2-arg and 3-arg widgets whose last string argument is a visible label:
+    // `.checkbox(&mut x, "...")`, `.selectable_label(cond, "...")`, `.selectable_value(&mut x, val, "...")`
+    for widget in [".checkbox(", ".selectable_label(", ".selectable_value("] {
+        let mut rest = collapsed.as_str();
+        while let Some(pos) = rest.find(widget) {
+            let after = &rest[pos + widget.len()..];
+            // Find matching closing paren (depth-aware for nested calls like Localizer::get(...))
+            let mut depth = 1usize;
+            let mut end_idx = None;
+            for (i, ch) in after.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ei) = end_idx {
+                let args = &after[..ei];
+                // Take the final comma-separated top-level argument
+                let mut d = 0usize;
+                let mut last_comma = 0usize;
+                for (i, ch) in args.char_indices() {
+                    match ch {
+                        '(' | '[' | '{' => d += 1,
+                        ')' | ']' | '}' => d = d.saturating_sub(1),
+                        ',' if d == 0 => last_comma = i + 1,
+                        _ => {}
+                    }
+                }
+                let last_arg = args[last_comma..].trim().trim_end_matches(',').trim();
+                if last_arg.starts_with('"') && last_arg.ends_with('"') && last_arg.len() >= 2 {
+                    let lit = &last_arg[1..last_arg.len() - 1];
+                    if lit.chars().any(char::is_alphabetic) && !allowed.contains(&lit) {
+                        offenders.push(format!("{widget}... {lit:?})"));
+                    }
+                }
+            }
+            rest = after;
+        }
+    }
+
+    assert!(
+        offenders.is_empty(),
+        "hard-coded UI strings: {offenders:#?}"
+    );
 }
