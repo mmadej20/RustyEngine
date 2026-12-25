@@ -1,0 +1,18 @@
+[package]
+name = "rusty-engine-peripherals"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+rusty-engine-core = { path = "../rusty-engine-core" }
+bitflags.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

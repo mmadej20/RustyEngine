@@ -1,0 +1,257 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rusty_engine_core::models::PeripheralsConfig;
+use rusty_engine_core::peripherals::{DeviceStatus, PeripheralKind};
+use rusty_engine_peripherals::hid_transport::{HidDeviceInfo, HidError, HidHandle, HidTransport};
+use rusty_engine_peripherals::manager::PeripheralManager;
+use rusty_engine_peripherals::protocols::{
+    controllers, incott, logitech, oem_families, razer, steelseries, universal,
+};
+
+#[test]
+fn steelseries_nova5_parses_online_charging_and_offline_frames() {
+    // Online 84%, not charging (data[1]=0x01 online, data[3]=84, data[4]=0x00)
+    let mut online = [0u8; 64];
+    online[0] = 0xB0;
+    online[1] = 0x01;
+    online[3] = 84;
+    online[4] = 0x00;
+    assert_eq!(
+        steelseries::parse_nova5_status_frame(&online),
+        Some(steelseries::SteelSeriesBatteryReading::Available {
+            percent: 84,
+            charging: false,
+        })
+    );
+
+    // Charging 92% with Windows leading 0x00 report ID
+    let mut charging = [0u8; 65];
+    charging[0] = 0x00;
+    charging[1] = 0xB0;
+    charging[2] = 0x01;
+    charging[4] = 92;
+    charging[5] = 0x01;
+    assert_eq!(
+        steelseries::parse_nova5_status_frame(&charging),
+        Some(steelseries::SteelSeriesBatteryReading::Available {
+            percent: 92,
+            charging: true,
+        })
+    );
+
+    // Headset offline (data[1] == 0x02)
+    let mut offline = [0u8; 64];
+    offline[0] = 0xB0;
+    offline[1] = 0x02;
+    assert_eq!(
+        steelseries::parse_nova5_status_frame(&offline),
+        Some(steelseries::SteelSeriesBatteryReading::Offline)
+    );
+}
+
+#[test]
+fn incott_g23_v2_pro_decodes_device_info_live_battery_and_paw3950_dpi() {
+    // Feature 0x09 0x8F reply: model 12 = G23 V2 Pro, receiver 2 = 8K, sensor 241 = PAW3950
+    let info_reply = [0x09, 0x8F, 0x01, 12, 2, 241, 0, 0, 0x5A];
+    let info = incott::parse_device_info_reply(&info_reply).expect("valid 0x8F");
+    assert_eq!(info.model_name, "Incott G23 V2 Pro");
+    assert_eq!(info.receiver_kind, incott::IncottReceiverKind::EightK);
+    assert_eq!(info.sensor, incott::IncottSensor::Paw3950);
+
+    // Packed Input Report 0x09:
+    // d0 = 78% discharging (0x4E)
+    // d1 = rate idx 4 (8000 Hz) | dpi stage 2 << 4 = 0x24
+    // d2 = debounce 4 ms
+    // d3..d5 = DPI 1600 -> hw = (1600/50) - 1 = 31 (0x1F) for X and Y
+    let push_frame = [0x09, 78, 0x24, 4, 0x00, 31, 31, 0x11, 0x00];
+    let mut layout = incott::IncottStatusLayout::Unknown;
+    let parsed = incott::parse_input_status_report(&push_frame, &mut layout, info.sensor)
+        .expect("packed push frame");
+    assert_eq!(parsed.percent_raw, 78);
+    assert!(!parsed.charging);
+    assert_eq!(parsed.dpi_x, Some(1600));
+    assert_eq!(parsed.dpi_y, None); // equal to X
+    assert_eq!(parsed.dpi_stage, Some(2));
+    assert_eq!(parsed.polling_rate_hz, Some(8000));
+}
+
+#[test]
+fn incott_li_ion_calibration_smooths_firmware_jump() {
+    let (p57, _) = incott::calibrate_incott_li_ion(57, false, false);
+    let (p45, _) = incott::calibrate_incott_li_ion(45, false, false);
+    assert!(p57 >= p45);
+    assert_eq!(
+        incott::calibrate_incott_li_ion(90, false, true),
+        (100, true)
+    );
+}
+
+#[test]
+fn logitech_hidpp_parses_unified_battery_and_live_dpi() {
+    let bat_reply = [0x10, 0x01, 0x05, 0x1A, 65, 0, 1]; // 65% charging
+    let bat = logitech::parse_hidpp_battery_reply(0x1004, &bat_reply).unwrap();
+    assert_eq!(bat.percent, 65);
+    assert!(bat.charging);
+
+    // 3200 DPI = 0x0C80
+    let dpi_reply = [0x10, 0x01, 0x08, 0x1A, 0x00, 0x0C, 0x80];
+    assert_eq!(logitech::parse_hidpp_dpi_reply(&dpi_reply), Some(3200));
+}
+
+#[test]
+fn razer_and_oem_families_and_controllers_parse_golden_frames() {
+    // Razer 91-byte battery reply (raw 191/255 = 74%)
+    let mut razer_rep = [0u8; 91];
+    razer_rep[1] = 0x02;
+    razer_rep[10] = 191;
+    assert_eq!(razer::parse_razer_battery_reply(&razer_rep), Some(74));
+
+    // Corsair Bragi 875 tenths -> 88%
+    let bragi = [0x01, 0x01, 0x02, 0x00, 0x6B, 0x03, 0x00, 0x00];
+    assert_eq!(oem_families::parse_corsair_bragi_battery(&bragi), Some(88));
+
+    // CompX 17-byte reply: 63% charging
+    let mut compx = [0u8; 17];
+    compx[0] = 0x08;
+    compx[1] = 0x04;
+    compx[6] = 63;
+    compx[7] = 1;
+    assert_eq!(
+        oem_families::parse_compx_17byte_reply(&compx),
+        Some((63, true))
+    );
+
+    // Sony DualSense USB report (byte 53 = 0x15 -> charging, level 5 -> 55%)
+    let mut ds = [0u8; 64];
+    ds[0] = 0x01;
+    ds[53] = 0x15;
+    assert_eq!(controllers::parse_dualsense_report(&ds), Some((55, true)));
+
+    // Nintendo Switch Pro report 0x30 (byte 2 upper nibble 0x70 -> charging + medium 75%)
+    let sw = [0x30, 0x00, 0x70];
+    assert_eq!(controllers::parse_switch_report(&sw), Some((75, true)));
+
+    // Bluetooth classifier handles keyboards, controllers, earbuds, mice, headsets
+    assert_eq!(
+        universal::classify_bluetooth_device_kind("Keychron K2 Pro"),
+        PeripheralKind::Keyboard
+    );
+    assert_eq!(
+        universal::classify_bluetooth_device_kind("Xbox Wireless Controller"),
+        PeripheralKind::Controller
+    );
+    assert_eq!(
+        universal::classify_bluetooth_device_kind("AirPods Pro"),
+        PeripheralKind::Earbuds
+    );
+}
+
+struct MockHandle {
+    inputs: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    features: Arc<Mutex<VecDeque<Vec<u8>>>>,
+}
+
+impl HidHandle for MockHandle {
+    fn write_output(&mut self, data: &[u8]) -> Result<usize, HidError> {
+        Ok(data.len())
+    }
+    fn read_input(&mut self, buf: &mut [u8], _timeout: Duration) -> Result<usize, HidError> {
+        let mut q = self.inputs.lock().unwrap();
+        let Some(next) = q.pop_front() else {
+            return Err(HidError::Timeout);
+        };
+        let n = next.len().min(buf.len());
+        buf[..n].copy_from_slice(&next[..n]);
+        Ok(n)
+    }
+    fn send_feature_report(&mut self, _data: &[u8]) -> Result<(), HidError> {
+        Ok(())
+    }
+    fn get_feature_report(&mut self, _report_id: u8, buf: &mut [u8]) -> Result<usize, HidError> {
+        let mut q = self.features.lock().unwrap();
+        let Some(next) = q.pop_front() else {
+            return Err(HidError::Timeout);
+        };
+        let n = next.len().min(buf.len());
+        buf[..n].copy_from_slice(&next[..n]);
+        Ok(n)
+    }
+}
+
+struct MockTransport {
+    devices: Vec<HidDeviceInfo>,
+    inputs: Arc<Mutex<VecDeque<Vec<u8>>>>,
+    features: Arc<Mutex<VecDeque<Vec<u8>>>>,
+}
+
+impl HidTransport for MockTransport {
+    fn enumerate(&self) -> Vec<HidDeviceInfo> {
+        self.devices.clone()
+    }
+    fn open(&self, _path: &str, _rw: bool) -> Result<Box<dyn HidHandle>, HidError> {
+        Ok(Box::new(MockHandle {
+            inputs: Arc::clone(&self.inputs),
+            features: Arc::clone(&self.features),
+        }))
+    }
+}
+
+#[test]
+fn incott_sleep_retains_cached_battery_and_dpi_never_shows_zero() {
+    let inputs = Arc::new(Mutex::new(VecDeque::from([
+        // Poll 1: Mouse is awake on 8K dongle, pushes 76% and 1600 DPI
+        vec![0x09, 76, 0x24, 4, 0x00, 31, 31, 0x11, 0x00],
+        // Poll 2: Mouse is asleep -> no input packets (Timeout)
+    ])));
+    let features = Arc::new(Mutex::new(VecDeque::from([
+        // Poll 1: 0x8F device info -> G23 V2 Pro, 8K receiver
+        vec![0x09, 0x8F, 0x01, 12, 2, 241, 0, 0, 0x5A],
+        // Poll 2: 0x8F device info -> still G23 V2 Pro, 8K receiver
+        vec![0x09, 0x8F, 0x01, 12, 2, 241, 0, 0, 0x5A],
+    ])));
+
+    let transport = Arc::new(MockTransport {
+        devices: vec![HidDeviceInfo {
+            path: "mock://incott-8k".to_string(),
+            vendor_id: incott::VENDOR_PIXART,
+            product_id: incott::PID_WIRELESS_DONGLE,
+            usage_page: incott::USAGE_PAGE_INCOTT,
+            usage: incott::USAGE_INCOTT,
+            interface_number: Some(2),
+            product_string: Some("INCOTT 8K Receiver".to_string()),
+            manufacturer_string: None,
+            input_report_len: 9,
+            output_report_len: 9,
+            feature_report_len: 9,
+        }],
+        inputs,
+        features,
+    });
+
+    let tmp_cache = std::env::temp_dir().join("rusty_engine_test_incott_cache.json");
+    let _ = std::fs::remove_file(&tmp_cache);
+
+    let manager = PeripheralManager::with_transport(transport, tmp_cache.clone());
+    let mut cfg = PeripheralsConfig::default();
+    cfg.enable_bluetooth = false;
+    cfg.enable_controllers = false;
+
+    // Poll 1: Awake
+    let list1 = manager.poll_once(&cfg, true);
+    assert_eq!(list1.len(), 1);
+    assert_eq!(list1[0].status, DeviceStatus::Online);
+    assert_eq!(list1[0].effective_battery_percent(), Some(76));
+    assert_eq!(list1[0].dpi.as_ref().map(|d| d.dpi_x), Some(1600));
+
+    // Poll 2: Asleep -> MUST retain 76% and 1600 DPI from cache instead of 0% / None!
+    let list2 = manager.poll_once(&cfg, false);
+    assert_eq!(list2.len(), 1);
+    assert_eq!(list2[0].status, DeviceStatus::Asleep);
+    assert_eq!(list2[0].effective_battery_percent(), Some(76));
+    assert!(list2[0].battery.as_ref().unwrap().is_cached);
+    assert_eq!(list2[0].dpi.as_ref().map(|d| d.dpi_x), Some(1600));
+
+    let _ = std::fs::remove_file(&tmp_cache);
+}

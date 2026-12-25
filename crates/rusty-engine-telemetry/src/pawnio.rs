@@ -1,0 +1,291 @@
+//! Native Rust interface for the signed Windows **PawnIO** driver (`https://pawnio.eu/`).
+//! Supports AMD Family 17h–1Ah (including Ryzen 5 9600X Zen 5 / Granite Ridge `0x1A44`)
+//! via SMN thermal register `0x00059800` (`THM_TCON_CUR_TMP`) and AMD RAPL MSRs (`0xC0010299`/`0xC001029B`),
+//! as well as Intel MSR temperature/RAPL.
+
+#[derive(Debug, Clone, Default)]
+pub struct PawnIoCpuReading {
+    pub temp_c: Option<f32>,
+    pub package_power_watts: Option<f32>,
+    pub clock_mhz: Option<f32>,
+}
+
+/// Decodes AMD Family 17h–1Ah `THM_TCON_CUR_TMP` (SMN register `0x00059800`) into °C.
+/// Per AMD PPR (Family 17h, 19h, 1Ah / Zen 5 Granite Ridge):
+/// - Bits [31:21]: temperature in 0.125°C steps
+/// - Bit 19 (`CUR_TEMP_RANGE_SEL`): when set, subtract 49.0°C offset
+pub fn decode_amd_smn_tctl_temp(raw_smn: u32) -> Option<f32> {
+    let raw_steps = (raw_smn >> 21) & 0x7FF;
+    let mut temp = (raw_steps as f32) * 0.125;
+    if (raw_smn & (1 << 19)) != 0 {
+        temp -= 49.0;
+    }
+    if (0.5..140.0).contains(&temp) {
+        Some(temp)
+    } else {
+        None
+    }
+}
+
+/// Decodes AMD RAPL `MSR_PWR_UNIT` (0xC0010299) energy status unit (joules per tick).
+/// Bits [12:8] encode ESU => unit = 0.5^ESU joules.
+pub fn decode_amd_rapl_energy_unit(msr_pwr_unit: u64) -> f64 {
+    let esu = ((msr_pwr_unit >> 8) & 0x1F) as u32;
+    0.5f64.powi(esu as i32)
+}
+
+/// Checks if the signed PawnIO driver is installed on Windows.
+#[cfg(windows)]
+pub fn is_pawnio_installed() -> bool {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
+    };
+    use windows::core::PCWSTR;
+
+    let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PawnIO\0"
+        .encode_utf16()
+        .collect();
+    let mut hkey = HKEY::default();
+    let res = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if res.is_ok() {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_pawnio_installed() -> bool {
+    false
+}
+
+#[cfg(windows)]
+mod win_impl {
+    use super::*;
+    use libloading::Library;
+    use std::ffi::{c_char, c_int, c_ulong, c_void};
+    use std::path::PathBuf;
+    use std::time::Instant;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+    use windows::core::PCWSTR;
+
+    type PawnIoHandle = *mut c_void;
+    type FnOpen = unsafe extern "C" fn(*mut PawnIoHandle) -> c_int;
+    type FnClose = unsafe extern "C" fn(PawnIoHandle) -> c_int;
+    type FnLoad = unsafe extern "C" fn(PawnIoHandle, *const u8, usize) -> c_int;
+    type FnExecute = unsafe extern "C" fn(
+        PawnIoHandle,
+        *const c_char,
+        *const u64,
+        usize,
+        *mut u64,
+        usize,
+        *mut usize,
+    ) -> c_int;
+
+    const AMD_SMN_THM_TCON_CUR_TMP: u64 = 0x0005_9800;
+    const MSR_AMD_PWR_UNIT: u64 = 0xC001_0299;
+    const MSR_AMD_PKG_ENERGY_STAT: u64 = 0xC001_029B;
+
+    pub struct PawnIoClient {
+        lib: Library,
+        handle: PawnIoHandle,
+        pci_mutex: Option<HANDLE>,
+        energy_unit_j: Option<f64>,
+        last_energy_raw: Option<(u32, Instant)>,
+    }
+
+    unsafe impl Send for PawnIoClient {}
+
+    impl PawnIoClient {
+        /// Attempts to open `PawnIOLib.dll` and load the signed `AMDFamily17.bin` module
+        /// (from `<exe_dir>/pawnio/` or PawnIO install directory) for Ryzen 5 9600X (Family 1Ah) telemetry.
+        pub fn try_open_amd() -> Option<Self> {
+            let dll_candidates = [
+                "PawnIOLib.dll".to_string(),
+                r"C:\Program Files\PawnIO\PawnIOLib.dll".to_string(),
+            ];
+            let lib = dll_candidates
+                .iter()
+                .find_map(|p| unsafe { Library::new(p).ok() })?;
+
+            let mut handle: PawnIoHandle = std::ptr::null_mut();
+            let opened = unsafe {
+                lib.get::<FnOpen>(b"pawnio_open\0")
+                    .ok()
+                    .is_some_and(|f| f(&mut handle) >= 0 && !handle.is_null())
+            };
+            if !opened {
+                return None;
+            }
+
+            // Locate signed AMDFamily17.bin module next to exe or in Program Files\PawnIO\modules
+            let mod_bytes = find_module_bytes("AMDFamily17.bin")?;
+            let loaded = unsafe {
+                lib.get::<FnLoad>(b"pawnio_load\0")
+                    .ok()
+                    .is_some_and(|f| f(handle, mod_bytes.as_ptr(), mod_bytes.len()) >= 0)
+            };
+            if !loaded {
+                unsafe {
+                    if let Ok(close) = lib.get::<FnClose>(b"pawnio_close\0") {
+                        let _ = close(handle);
+                    }
+                }
+                return None;
+            }
+
+            // Global PCI mutex shared with HWiNFO64 / LibreHardwareMonitor for safe SMN access
+            let mutex_name: Vec<u16> = "Global\\Access_PCI\0".encode_utf16().collect();
+            let pci_mutex = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())).ok() };
+
+            let mut client = Self {
+                lib,
+                handle,
+                pci_mutex,
+                energy_unit_j: None,
+                last_energy_raw: None,
+            };
+
+            if let Some(unit_msr) = client.read_msr(MSR_AMD_PWR_UNIT) {
+                client.energy_unit_j = Some(decode_amd_rapl_energy_unit(unit_msr));
+            }
+
+            Some(client)
+        }
+
+        fn execute(&self, fn_name: &[u8], input: &[u64]) -> Option<u64> {
+            let mut out = [0u64; 1];
+            let mut out_len = 0usize;
+            let rc = unsafe {
+                let exec = self.lib.get::<FnExecute>(b"pawnio_execute\0").ok()?;
+                exec(
+                    self.handle,
+                    fn_name.as_ptr().cast(),
+                    input.as_ptr(),
+                    input.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                )
+            };
+            if rc >= 0 && out_len >= 1 {
+                Some(out[0])
+            } else {
+                None
+            }
+        }
+
+        fn read_msr(&self, msr: u64) -> Option<u64> {
+            self.execute(b"ioctl_read_msr\0", &[msr])
+        }
+
+        fn read_smn(&self, offset: u64) -> Option<u32> {
+            let locked = if let Some(m) = self.pci_mutex {
+                let w = unsafe { WaitForSingleObject(m, 50) };
+                w == WAIT_OBJECT_0 || w == WAIT_ABANDONED
+            } else {
+                false
+            };
+
+            let val = self
+                .execute(b"ioctl_read_smn\0", &[offset])
+                .map(|v| v as u32);
+
+            if locked && let Some(m) = self.pci_mutex {
+                unsafe {
+                    let _ = ReleaseMutex(m);
+                }
+            }
+            val
+        }
+
+        pub fn read_amd_cpu(&mut self) -> PawnIoCpuReading {
+            let temp_c = self
+                .read_smn(AMD_SMN_THM_TCON_CUR_TMP)
+                .and_then(decode_amd_smn_tctl_temp);
+
+            let package_power_watts = if let (Some(unit), Some(energy_msr)) =
+                (self.energy_unit_j, self.read_msr(MSR_AMD_PKG_ENERGY_STAT))
+            {
+                let cur = (energy_msr & 0xFFFF_FFFF) as u32;
+                let now = Instant::now();
+                let watts = self.last_energy_raw.and_then(|(prev, prev_t)| {
+                    let dt = now.duration_since(prev_t).as_secs_f64();
+                    if dt < 0.1 {
+                        return None;
+                    }
+                    let delta = cur.wrapping_sub(prev) as f64;
+                    let w = (delta * unit) / dt;
+                    (w >= 0.0 && w < 500.0).then_some(w as f32)
+                });
+                self.last_energy_raw = Some((cur, now));
+                watts
+            } else {
+                None
+            };
+
+            PawnIoCpuReading {
+                temp_c,
+                package_power_watts,
+                clock_mhz: None,
+            }
+        }
+    }
+
+    impl Drop for PawnIoClient {
+        fn drop(&mut self) {
+            unsafe {
+                if let Ok(close) = self.lib.get::<FnClose>(b"pawnio_close\0") {
+                    let _ = close(self.handle);
+                }
+                if let Some(m) = self.pci_mutex {
+                    let _ = CloseHandle(m);
+                }
+            }
+        }
+    }
+
+    fn find_module_bytes(file_name: &str) -> Option<Vec<u8>> {
+        let mut paths = Vec::new();
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            paths.push(dir.join("pawnio").join(file_name));
+            paths.push(dir.join(file_name));
+        }
+        paths.push(PathBuf::from(r"C:\Program Files\PawnIO\modules").join(file_name));
+        paths.into_iter().find_map(|p| std::fs::read(p).ok())
+    }
+
+    #[allow(dead_code)]
+    const _UNUSED: c_ulong = 0;
+}
+
+#[cfg(windows)]
+pub use win_impl::PawnIoClient;
+
+#[cfg(not(windows))]
+pub struct PawnIoClient;
+
+#[cfg(not(windows))]
+impl PawnIoClient {
+    pub fn try_open_amd() -> Option<Self> {
+        None
+    }
+    pub fn read_amd_cpu(&mut self) -> PawnIoCpuReading {
+        PawnIoCpuReading::default()
+    }
+}
