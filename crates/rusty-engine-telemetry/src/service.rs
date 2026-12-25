@@ -8,6 +8,7 @@ use rusty_engine_core::peripherals::PeripheralState;
 use rusty_engine_core::scheduler::SnapshotProvider;
 use sysinfo::{Disks, Networks, System};
 
+use crate::cpu_load::CpuLoadSampler;
 use crate::hwinfo_shm;
 use crate::nvml::{NvidiaGpuReading, NvmlReader};
 use crate::pawnio::{self, PawnIoClient};
@@ -15,6 +16,7 @@ use crate::windows_native;
 
 pub struct TelemetryService {
     sys: Mutex<System>,
+    cpu_sampler: CpuLoadSampler,
     networks: Mutex<Networks>,
     disks: Mutex<Disks>,
     last_net_sample: Mutex<Instant>,
@@ -25,7 +27,7 @@ pub struct TelemetryService {
 
 impl TelemetryService {
     pub fn new(peripherals_source: Arc<Mutex<Vec<PeripheralState>>>) -> Self {
-        let mut sys = System::new_all();
+        let mut sys = System::new();
         sys.refresh_cpu_all();
         sys.refresh_memory();
         let networks = Networks::new_with_refreshed_list();
@@ -35,6 +37,7 @@ impl TelemetryService {
 
         Self {
             sys: Mutex::new(sys),
+            cpu_sampler: CpuLoadSampler::new(),
             networks: Mutex::new(networks),
             disks: Mutex::new(disks),
             last_net_sample: Mutex::new(Instant::now()),
@@ -64,7 +67,7 @@ impl TelemetryService {
             sys.refresh_cpu_frequency();
             sys.refresh_memory();
 
-            let load = sys.global_cpu_usage();
+            let load = self.cpu_sampler.sample();
             let freqs: Vec<f32> = sys
                 .cpus()
                 .iter()
@@ -93,7 +96,7 @@ impl TelemetryService {
                 .unwrap_or_else(|| "CPU".to_string());
 
             (
-                Some(load),
+                load,
                 avg_clock,
                 pct,
                 Some((used_bytes / gb) as f32),

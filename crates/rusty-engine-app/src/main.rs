@@ -204,14 +204,35 @@ fn main() {
         let sched = Arc::clone(&scheduler);
         let dirty = Arc::clone(&pill_dirty);
         let open_flag = Arc::clone(&open_editor_requested);
-        let cfg_svc = Arc::clone(&config_service);
+        // Disk I/O must never run inside the Win32 window procedure: debounce saves on a worker thread.
+        let (save_tx, save_rx) =
+            std::sync::mpsc::channel::<Box<rusty_engine_core::models::AppConfig>>();
+        {
+            let cfg_svc = Arc::clone(&config_service);
+            let _ = std::thread::Builder::new()
+                .name("rusty-config-saver".to_string())
+                .spawn(move || {
+                    while let Ok(mut latest) = save_rx.recv() {
+                        while let Ok(next) = save_rx.recv_timeout(Duration::from_millis(300)) {
+                            latest = next;
+                        }
+                        let _ = cfg_svc.save(&latest);
+                    }
+                });
+        }
+        let save_tx = std::sync::Mutex::new(save_tx);
+        let queue_save = move |c: &rusty_engine_core::models::AppConfig| {
+            if let Ok(tx) = save_tx.lock() {
+                let _ = tx.send(Box::new(c.clone())).is_ok();
+            }
+        };
         Arc::new(move |cmd| match cmd {
             PillCommand::OpenEditor => open_flag.store(true, Ordering::Relaxed),
             PillCommand::ToggleLock => {
                 if let Ok(mut c) = cfg.lock() {
                     c.pill_widget.lock_position = !c.pill_widget.lock_position;
                     sched.update_config(c.clone());
-                    let _ = cfg_svc.save(&c);
+                    queue_save(&c);
                     dirty.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -219,7 +240,7 @@ fn main() {
                 if let Ok(mut c) = cfg.lock() {
                     c.pill_widget.click_through = !c.pill_widget.click_through;
                     sched.update_config(c.clone());
-                    let _ = cfg_svc.save(&c);
+                    queue_save(&c);
                     dirty.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -227,7 +248,7 @@ fn main() {
                 if let Ok(mut c) = cfg.lock() {
                     c.pill_widget.enabled = false;
                     sched.update_config(c.clone());
-                    let _ = cfg_svc.save(&c);
+                    queue_save(&c);
                     dirty.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -236,7 +257,7 @@ fn main() {
                     c.pill_widget.pos_x = Some(x);
                     c.pill_widget.pos_y = Some(y);
                     sched.update_config(c.clone());
-                    let _ = cfg_svc.save(&c);
+                    queue_save(&c);
                     dirty.fetch_add(1, Ordering::Relaxed);
                 }
             }
