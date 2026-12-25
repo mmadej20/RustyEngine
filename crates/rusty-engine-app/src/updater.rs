@@ -600,6 +600,16 @@ pub fn run_elevated_per_machine_update(
         return Err("Refusing elevated update outside Program Files".to_string());
     }
 
+    // Sweep stale >24h elevated staging dirs here too so Per-Machine users who normally run
+    // RustyEngine non-elevated never accumulate old installer copies in %SystemRoot%\Temp.
+    if let Ok(admin_tmp) = windows_sys::admin_temp_dir() {
+        sweep_stale_dirs_in(
+            &admin_tmp,
+            Some("rustyengine-update-"),
+            Duration::from_secs(24 * 60 * 60),
+        );
+    }
+
     let cancel = AtomicBool::new(false);
     let outcome = check_for_updates(
         InstallMode::InstalledPerMachine,

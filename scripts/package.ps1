@@ -31,6 +31,8 @@ if ($Version -match '^v\d+\.\d+\.\d+') {
         if ($cargoVer -ne $cleanVer) {
             throw "Release tag version ($cleanVer) does not match Cargo.toml workspace version ($cargoVer)."
         }
+    } else {
+        throw "Could not find workspace version in Cargo.toml."
     }
 }
 

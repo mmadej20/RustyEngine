@@ -152,7 +152,7 @@ mod win_impl {
     use std::process::Command;
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HLOCAL,
-        LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0,
+        LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -689,6 +689,8 @@ mod win_impl {
                     GetExitCodeProcess(proc.0, &mut exit_code)
                         .map_err(|e| format!("Failed reading elevated updater exit code: {e}"))?;
                     return Ok(Some(exit_code));
+                } else if wait != WAIT_TIMEOUT {
+                    return Err("Failed waiting for elevated updater process.".to_string());
                 }
             }
         }

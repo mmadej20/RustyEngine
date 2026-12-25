@@ -194,7 +194,7 @@ begin
       if MsgBox(
         FmtMessage(SetupMessage(msgSetupAppRunningError), ['RustyEngine']),
         mbError,
-        MB_RETRYCANCEL
+        MB_OKCANCEL
       ) = IDCANCEL then
       begin
         Result := False;
@@ -217,7 +217,7 @@ begin
     if MsgBox(
       FmtMessage(SetupMessage(msgUninstallAppRunningError), ['RustyEngine']),
       mbError,
-      MB_RETRYCANCEL
+      MB_OKCANCEL
     ) = IDCANCEL then
     begin
       Result := False;
