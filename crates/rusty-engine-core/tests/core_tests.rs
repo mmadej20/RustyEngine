@@ -423,3 +423,48 @@ fn battery_alert_respects_charging_and_per_device_thresholds() {
     assert_eq!(alert.kind, AlertKind::LowBattery);
     assert!(alert.detail.contains("18%"));
 }
+
+/// Guards against English-only UI: user-visible egui widgets in the editor must go through `Localizer`.
+#[test]
+fn editor_gui_has_no_hardcoded_visible_labels() {
+    let src = include_str!("../../rusty-engine-app/src/gui.rs");
+    let allowed = [
+        "GPU",
+        "Language / Język / Мова",
+        "X",
+        "RustyEngine",
+        "⏭",
+        "⏮",
+        "▶",
+        "⏸",
+    ];
+    let needles = [
+        ".label(\"",
+        ".button(\"",
+        ".small_button(\"",
+        ".heading(\"",
+        ".strong(\"",
+        "from_label(\"",
+        ".text(\"",
+    ];
+    let mut offenders = Vec::new();
+    for (idx, line) in src.lines().enumerate() {
+        for needle in needles {
+            let mut rest = line;
+            while let Some(pos) = rest.find(needle) {
+                let after = &rest[pos + needle.len()..];
+                if let Some(end) = after.find('"') {
+                    let lit = &after[..end];
+                    if lit.chars().any(char::is_alphabetic) && !allowed.contains(&lit) {
+                        offenders.push(format!("gui.rs:{}: {lit:?}", idx + 1));
+                    }
+                }
+                rest = after;
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "hard-coded UI strings: {offenders:#?}"
+    );
+}

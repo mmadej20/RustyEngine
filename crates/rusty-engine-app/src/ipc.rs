@@ -69,6 +69,7 @@ pub enum IpcResponse {
     Error(String),
 }
 
+#[derive(Clone)]
 pub struct IpcClient {
     addr: SocketAddr,
     token: String,

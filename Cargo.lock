@@ -2819,7 +2819,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty-engine-app"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ab_glyph",
  "chrono",
@@ -2842,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-engine-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "bitflags 2.13.2",
  "chrono",
@@ -2854,7 +2854,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-engine-peripherals"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "bitflags 2.13.2",
  "chrono",
@@ -2867,7 +2867,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-engine-probe"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "rusty-engine-core",
@@ -2878,7 +2878,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-engine-telemetry"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "libloading 0.8.9",

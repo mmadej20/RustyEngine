@@ -3,7 +3,7 @@
 //! over authenticated loopback IPC so closing to tray frees 100% of GPU/GUI RAM and reopening works indefinitely.
 
 use std::sync::mpsc::{self, Receiver};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use eframe::egui::{self, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
 use rusty_engine_core::config::{ConfigPresets, ConfigService};
@@ -45,15 +45,61 @@ pub fn run_editor_client(port: u16, token: String) {
         ..Default::default()
     };
 
+    let poll_client = client.clone();
     let app = RustyEditorApp::new(client, initial);
     let _ = eframe::run_native(
         "RustyEngine",
         options,
         Box::new(move |cc| {
             apply_steelseries_dark_theme(&cc.egui_ctx);
+            let mut app = app;
+            app.poll_rx = Some(spawn_state_poller(poll_client, cc.egui_ctx.clone()));
             Ok(Box::new(app))
         }),
     );
+}
+
+/// Result of one background `GetState` poll.
+enum PollResult {
+    State(Box<EditorSnapshot>),
+    DaemonGone,
+}
+
+/// Polls the daemon on a dedicated thread so the UI thread never waits on TCP/JSON (no stutter) and
+/// only repaints when fresh data actually arrives.
+fn spawn_state_poller(client: IpcClient, ctx: egui::Context) -> Receiver<PollResult> {
+    let (tx, rx) = mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("rusty-editor-poller".to_string())
+        .spawn(move || {
+            let mut failures = 0u32;
+            loop {
+                std::thread::sleep(Duration::from_millis(400));
+                let msg = match client.call(IpcCommand::GetState) {
+                    Ok(IpcResponse::State(snap)) => {
+                        failures = 0;
+                        PollResult::State(snap)
+                    }
+                    Ok(_) => continue,
+                    Err(_) => {
+                        failures += 1;
+                        if failures < 3 {
+                            continue;
+                        }
+                        PollResult::DaemonGone
+                    }
+                };
+                let gone = matches!(msg, PollResult::DaemonGone);
+                if tx.send(msg).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+                if gone {
+                    break;
+                }
+            }
+        });
+    rx
 }
 
 struct RustyEditorApp {
@@ -61,7 +107,7 @@ struct RustyEditorApp {
     config_service: ConfigService,
     snapshot: EditorSnapshot,
     cfg: AppConfig,
-    last_poll: Instant,
+    poll_rx: Option<Receiver<PollResult>>,
     tab: ActiveTab,
     selected_screen_idx: usize,
     sensor_filter: String,
@@ -81,7 +127,7 @@ impl RustyEditorApp {
             config_service: ConfigService::new(None),
             snapshot,
             cfg,
-            last_poll: Instant::now(),
+            poll_rx: None,
             tab: ActiveTab::Screens,
             selected_screen_idx: 0,
             sensor_filter: String::new(),
@@ -102,33 +148,38 @@ impl RustyEditorApp {
         });
     }
 
-    fn refresh_snapshot(&mut self, ctx: &egui::Context) {
-        match self.client.call(IpcCommand::GetState) {
-            Ok(IpcResponse::State(snap)) => {
-                if snap.daemon_quitting {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    return;
+    fn apply_polled_state(&mut self, ctx: &egui::Context) {
+        let mut latest = None;
+        let mut gone = false;
+        if let Some(rx) = &self.poll_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    PollResult::State(s) => latest = Some(s),
+                    PollResult::DaemonGone => gone = true,
                 }
-                if snap.focus_requested {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                // Sync externally mutated pill flags (from tray / pill drag)
-                self.cfg.pill_widget.enabled = snap.config.pill_widget.enabled;
-                self.cfg.pill_widget.lock_position = snap.config.pill_widget.lock_position;
-                self.cfg.pill_widget.click_through = snap.config.pill_widget.click_through;
-                self.cfg.pill_widget.pos_x = snap.config.pill_widget.pos_x;
-                self.cfg.pill_widget.pos_y = snap.config.pill_widget.pos_y;
-                self.snapshot = *snap;
             }
-            Err(_) => {
-                // Daemon exited — close editor cleanly.
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            _ => {}
         }
-        self.last_poll = Instant::now();
+        if gone {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let Some(snap) = latest else { return };
+        if snap.daemon_quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if snap.focus_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        // Sync externally mutated pill flags (from tray / pill drag)
+        self.cfg.pill_widget.enabled = snap.config.pill_widget.enabled;
+        self.cfg.pill_widget.lock_position = snap.config.pill_widget.lock_position;
+        self.cfg.pill_widget.click_through = snap.config.pill_widget.click_through;
+        self.cfg.pill_widget.pos_x = snap.config.pill_widget.pos_x;
+        self.cfg.pill_widget.pos_y = snap.config.pill_widget.pos_y;
+        self.snapshot = *snap;
     }
 }
 
@@ -142,11 +193,7 @@ impl Drop for RustyEditorApp {
 
 impl eframe::App for RustyEditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(350));
-
-        if self.last_poll.elapsed() >= Duration::from_millis(350) {
-            self.refresh_snapshot(ctx);
-        }
+        self.apply_polled_state(ctx);
 
         // Check async PawnIO installer worker completion without blocking UI
         if let Some(rx) = &self.pawnio_rx
@@ -157,19 +204,14 @@ impl eframe::App for RustyEditorApp {
                 PawnIoSetupResult::Installed => {
                     let _ = self.client.call(IpcCommand::ReloadPawnIoDriver);
                     self.snapshot.pawnio_installed = true;
-                    self.status_toast =
-                        Some("PawnIO driver installed and reloaded live".to_string());
+                    self.status_toast = Some(Localizer::get("Toast_PawnIoInstalled").to_string());
                 }
                 PawnIoSetupResult::RestartRequired => {
                     self.snapshot.pawnio_installed = true;
-                    self.status_toast = Some(
-                        "PawnIO installed — please restart Windows to activate CPU sensors"
-                            .to_string(),
-                    );
+                    self.status_toast = Some(Localizer::get("Toast_PawnIoRestart").to_string());
                 }
                 PawnIoSetupResult::NotInstalled => {
-                    self.status_toast =
-                        Some("PawnIO installation was cancelled or did not complete".to_string());
+                    self.status_toast = Some(Localizer::get("Toast_PawnIoCancelled").to_string());
                 }
             }
         }
@@ -244,7 +286,7 @@ impl eframe::App for RustyEditorApp {
                                         .add_enabled(
                                             !busy,
                                             egui::Button::new(if busy {
-                                                "Installing PawnIO...".to_string()
+                                                Localizer::get("Ui_InstallingPawnIo").to_string()
                                             } else {
                                                 Localizer::get("Driver_Install")
                                             }),
@@ -414,7 +456,7 @@ fn unpack_oled_bitmap_to_rgba(width: usize, height: usize, packed: &[u8]) -> Vec
 impl RustyEditorApp {
     fn render_screens_tab(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig, dirty: &mut bool) {
         ui.horizontal(|ui| {
-            if ui.button("+ Add Screen").clicked() {
+            if ui.button(Localizer::get("Ui_AddScreen")).clicked() {
                 cfg.screens.push(ScreenConfig {
                     id: uuid::Uuid::new_v4().simple().to_string(),
                     name: Localizer::get("Screen_New"),
@@ -430,31 +472,34 @@ impl RustyEditorApp {
                 self.selected_screen_idx = cfg.screens.len() - 1;
                 *dirty = true;
             }
-            if ui.button("+ Peripherals Screen").clicked() {
+            if ui
+                .button(Localizer::get("Ui_AddPeripheralsScreen"))
+                .clicked()
+            {
                 cfg.screens.push(ConfigPresets::create_peripherals_screen());
                 self.selected_screen_idx = cfg.screens.len() - 1;
                 *dirty = true;
             }
-            if ui.button("Preset: Default").clicked() {
+            if ui.button(Localizer::get("Ui_PresetDefault")).clicked() {
                 cfg.screens = ConfigPresets::create_default().screens;
                 self.selected_screen_idx = 0;
                 *dirty = true;
             }
-            if ui.button("Preset: Grid 2x2").clicked() {
+            if ui.button(Localizer::get("Ui_PresetGrid")).clicked() {
                 cfg.screens = ConfigPresets::create_telemetry_grid_preset_screens();
                 self.selected_screen_idx = 0;
                 *dirty = true;
             }
-            if ui.button("Export JSON").clicked()
+            if ui.button(Localizer::get("Ui_ExportJson")).clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("JSON", &["json"])
                     .set_file_name("rusty-engine-config.json")
                     .save_file()
                 && self.config_service.export_to(cfg, &path).is_ok()
             {
-                self.status_toast = Some("Config exported".to_string());
+                self.status_toast = Some(Localizer::get("Toast_ConfigExported").to_string());
             }
-            if ui.button("Import JSON").clicked()
+            if ui.button(Localizer::get("Ui_ImportJson")).clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("JSON", &["json"])
                     .pick_file()
@@ -463,13 +508,13 @@ impl RustyEditorApp {
                 *cfg = imported;
                 self.selected_screen_idx = 0;
                 *dirty = true;
-                self.status_toast = Some("Config imported".to_string());
+                self.status_toast = Some(Localizer::get("Toast_ConfigImported").to_string());
             }
         });
 
         ui.separator();
         ui.columns(2, |cols| {
-            cols[0].heading("Screens");
+            cols[0].heading(Localizer::get("Ui_Screens"));
             let mut remove_idx = None;
             let mut dup_idx = None;
             for (idx, sc) in cfg.screens.iter_mut().enumerate() {
@@ -484,7 +529,7 @@ impl RustyEditorApp {
                         self.selected_screen_idx = idx;
                         let _ = self.client.call(IpcCommand::SelectScreen(sc.id.clone()));
                     }
-                    if ui.small_button("Dup").clicked() {
+                    if ui.small_button(Localizer::get("Ui_Duplicate")).clicked() {
                         dup_idx = Some(idx);
                     }
                     if ui.small_button("X").clicked() {
@@ -506,16 +551,16 @@ impl RustyEditorApp {
             }
 
             if let Some(screen) = cfg.screens.get_mut(self.selected_screen_idx) {
-                cols[1].heading("Screen Editor");
+                cols[1].heading(Localizer::get("Ui_ScreenEditor"));
                 cols[1].horizontal(|ui| {
-                    ui.label("Name:");
+                    ui.label(Localizer::get("Ui_Name"));
                     if ui.text_edit_singleline(&mut screen.name).changed() {
                         screen.name_key = None;
                         *dirty = true;
                     }
                 });
                 cols[1].horizontal(|ui| {
-                    ui.label("Duration (s):");
+                    ui.label(Localizer::get("Ui_DurationSeconds"));
                     if ui
                         .add(egui::Slider::new(&mut screen.duration_seconds, 1..=60))
                         .changed()
@@ -523,7 +568,7 @@ impl RustyEditorApp {
                         *dirty = true;
                     }
                 });
-                egui::ComboBox::from_label("Layout")
+                egui::ComboBox::from_label(Localizer::get("Ui_Layout"))
                     .selected_text(MetricCatalog::layout_display_name(screen.layout))
                     .show_ui(&mut cols[1], |ui| {
                         for layout in [
@@ -547,13 +592,22 @@ impl RustyEditorApp {
                         }
                     });
                 cols[1].horizontal(|ui| {
-                    if ui.checkbox(&mut screen.show_icons, "Icons").changed() {
+                    if ui
+                        .checkbox(&mut screen.show_icons, Localizer::get("Ui_Icons"))
+                        .changed()
+                    {
                         *dirty = true;
                     }
-                    if ui.checkbox(&mut screen.show_dividers, "Dividers").changed() {
+                    if ui
+                        .checkbox(&mut screen.show_dividers, Localizer::get("Ui_Dividers"))
+                        .changed()
+                    {
                         *dirty = true;
                     }
-                    if ui.checkbox(&mut screen.invert_colors, "Invert").changed() {
+                    if ui
+                        .checkbox(&mut screen.invert_colors, Localizer::get("Ui_Invert"))
+                        .changed()
+                    {
                         *dirty = true;
                     }
                 });
@@ -603,7 +657,10 @@ impl RustyEditorApp {
                         });
                     cols[1].horizontal(|ui| {
                         if ui
-                            .checkbox(&mut slot.show_progress_bar, "Progress Bar")
+                            .checkbox(
+                                &mut slot.show_progress_bar,
+                                Localizer::get("Ui_ProgressBar"),
+                            )
                             .changed()
                         {
                             *dirty = true;
@@ -665,7 +722,7 @@ impl RustyEditorApp {
         });
         tex.set(img, TextureOptions::LINEAR);
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label("Live Preview:");
+            ui.label(Localizer::get("Ui_LivePreview"));
             ui.image((
                 tex.id(),
                 egui::vec2(preview.width as f32, preview.height as f32),
@@ -735,15 +792,27 @@ impl RustyEditorApp {
         });
 
         ui.horizontal(|ui| {
-            ui.label("Theme:");
+            ui.label(Localizer::get("Ui_Theme"));
             *dirty |= ui
-                .selectable_value(&mut p.theme, PillTheme::DarkSteel, "Dark Steel")
+                .selectable_value(
+                    &mut p.theme,
+                    PillTheme::DarkSteel,
+                    Localizer::get("Ui_ThemeDarkSteel"),
+                )
                 .changed();
             *dirty |= ui
-                .selectable_value(&mut p.theme, PillTheme::Light, "Light")
+                .selectable_value(
+                    &mut p.theme,
+                    PillTheme::Light,
+                    Localizer::get("Ui_ThemeLight"),
+                )
                 .changed();
             *dirty |= ui
-                .selectable_value(&mut p.theme, PillTheme::AutoWindows, "Auto (Windows)")
+                .selectable_value(
+                    &mut p.theme,
+                    PillTheme::AutoWindows,
+                    Localizer::get("Ui_ThemeAuto"),
+                )
                 .changed();
         });
 
@@ -765,15 +834,21 @@ impl RustyEditorApp {
         ui.heading(Localizer::get("Peripherals_Title"));
         ui.horizontal(|ui| {
             *dirty |= ui
-                .checkbox(&mut cfg.peripherals.enable_hid_24ghz, "USB HID 2.4 GHz")
+                .checkbox(
+                    &mut cfg.peripherals.enable_hid_24ghz,
+                    Localizer::get("Ui_Hid24"),
+                )
                 .changed();
             *dirty |= ui
-                .checkbox(&mut cfg.peripherals.enable_bluetooth, "Bluetooth / BLE")
+                .checkbox(
+                    &mut cfg.peripherals.enable_bluetooth,
+                    Localizer::get("Ui_Bluetooth"),
+                )
                 .changed();
             *dirty |= ui
                 .checkbox(
                     &mut cfg.peripherals.enable_controllers,
-                    "Controllers (Xbox/PS/Switch)",
+                    Localizer::get("Ui_Controllers"),
                 )
                 .changed();
         });
@@ -786,7 +861,7 @@ impl RustyEditorApp {
         *dirty |= ui
             .checkbox(
                 &mut cfg.peripherals.keep_cached_when_headset_off,
-                "Keep cached headset battery when switched off",
+                Localizer::get("Ui_KeepCachedHeadset"),
             )
             .changed();
 
@@ -797,7 +872,7 @@ impl RustyEditorApp {
                 self.client.call(IpcCommand::GetDiagnosticReport)
         {
             ui.ctx().copy_text(report);
-            self.status_toast = Some("Diagnostic report copied to clipboard".to_string());
+            self.status_toast = Some(Localizer::get("Toast_DiagCopied").to_string());
         }
 
         ui.separator();
@@ -832,7 +907,10 @@ impl RustyEditorApp {
 
                     ui.horizontal(|ui| {
                         let mut hidden = cfg.peripherals.hidden_devices.contains(&dev.id);
-                        if ui.checkbox(&mut hidden, "Hide on Pill").changed() {
+                        if ui
+                            .checkbox(&mut hidden, Localizer::get("Ui_HideOnPill"))
+                            .changed()
+                        {
                             if hidden {
                                 cfg.peripherals.hidden_devices.push(dev.id.clone());
                             } else {
@@ -846,7 +924,7 @@ impl RustyEditorApp {
                             .get(&dev.id)
                             .cloned()
                             .unwrap_or_default();
-                        ui.label("Alias:");
+                        ui.label(Localizer::get("Ui_Alias"));
                         if ui
                             .add(egui::TextEdit::singleline(&mut alias_buf).desired_width(100.0))
                             .changed()
@@ -946,7 +1024,7 @@ impl RustyEditorApp {
         all_sensors: &[rusty_engine_core::models::SensorInfo],
     ) {
         ui.horizontal(|ui| {
-            ui.label("Filter:");
+            ui.label(Localizer::get("Ui_Filter"));
             ui.text_edit_singleline(&mut self.sensor_filter);
         });
         ui.separator();
@@ -955,11 +1033,11 @@ impl RustyEditorApp {
             .striped(true)
             .num_columns(5)
             .show(ui, |ui| {
-                ui.strong("Component");
-                ui.strong("Sensor");
-                ui.strong("Type");
-                ui.strong("Value");
-                ui.strong("Identifier");
+                ui.strong(Localizer::get("Ui_Component"));
+                ui.strong(Localizer::get("Ui_Sensor"));
+                ui.strong(Localizer::get("Ui_Type"));
+                ui.strong(Localizer::get("Ui_Value"));
+                ui.strong(Localizer::get("Ui_Identifier"));
                 ui.end_row();
                 for s in all_sensors {
                     if !needle.is_empty()
@@ -1010,7 +1088,7 @@ impl RustyEditorApp {
                 }
             });
 
-        egui::ComboBox::from_label("OLED Device Profile")
+        egui::ComboBox::from_label(Localizer::get("Ui_OledProfile"))
             .selected_text(OledDeviceSpec::from_profile(cfg.device_profile).display_name)
             .show_ui(ui, |ui| {
                 for spec in OledDeviceSpec::ALL {
@@ -1024,7 +1102,7 @@ impl RustyEditorApp {
             });
 
         ui.horizontal(|ui| {
-            ui.label("Render Mode:");
+            ui.label(Localizer::get("Ui_RenderMode"));
             *dirty |= ui
                 .selectable_value(&mut cfg.render_mode, OledRenderMode::Bitmap, "1-bit Bitmap")
                 .changed();
@@ -1032,13 +1110,16 @@ impl RustyEditorApp {
                 .selectable_value(
                     &mut cfg.render_mode,
                     OledRenderMode::TextFallback,
-                    "Text Fallback",
+                    Localizer::get("Ui_TextFallback"),
                 )
                 .changed();
         });
 
         *dirty |= ui
-            .add(egui::Slider::new(&mut cfg.refresh_interval_ms, 250..=5000).text("Refresh (ms)"))
+            .add(
+                egui::Slider::new(&mut cfg.refresh_interval_ms, 250..=5000)
+                    .text(Localizer::get("Ui_RefreshMs")),
+            )
             .changed();
         *dirty |= ui
             .checkbox(&mut cfg.enable_pixel_shift, "OLED Pixel Shift (±1 px)")
@@ -1046,12 +1127,12 @@ impl RustyEditorApp {
         *dirty |= ui
             .add(
                 egui::Slider::new(&mut cfg.pixel_shift_interval_minutes, 1..=60)
-                    .text("Pixel Shift Interval (min)"),
+                    .text(Localizer::get("Ui_PixelShift")),
             )
             .changed();
 
         ui.horizontal(|ui| {
-            ui.label("Temperature Unit:");
+            ui.label(Localizer::get("Ui_TempUnit"));
             *dirty |= ui
                 .selectable_value(&mut cfg.temperature_unit, TemperatureUnit::Celsius, "°C")
                 .changed();
@@ -1061,7 +1142,7 @@ impl RustyEditorApp {
         });
 
         ui.horizontal(|ui| {
-            ui.label("Network Unit:");
+            ui.label(Localizer::get("Ui_NetUnit"));
             *dirty |= ui
                 .selectable_value(
                     &mut cfg.network_speed_unit,
@@ -1082,12 +1163,15 @@ impl RustyEditorApp {
             egui::ComboBox::from_label("GPU")
                 .selected_text(
                     cfg.selected_gpu_name
-                        .as_deref()
-                        .unwrap_or("Auto (Discrete priority)"),
+                        .clone()
+                        .unwrap_or_else(|| Localizer::get("Ui_GpuAutoDiscrete")),
                 )
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(cfg.selected_gpu_name.is_none(), "Auto")
+                        .selectable_label(
+                            cfg.selected_gpu_name.is_none(),
+                            Localizer::get("Ui_Auto"),
+                        )
                         .clicked()
                     {
                         cfg.selected_gpu_name = None;
@@ -1109,7 +1193,7 @@ impl RustyEditorApp {
         if ui
             .checkbox(
                 &mut cfg.start_with_windows,
-                "Start with Windows (Standard user)",
+                Localizer::get("Ui_StartStandard"),
             )
             .changed()
         {
@@ -1142,9 +1226,9 @@ impl RustyEditorApp {
                         cfg.start_with_windows = false;
                     }
                     self.status_toast = Some(if cfg.start_with_windows_elevated {
-                        "Elevated Task Scheduler autostart enabled".to_string()
+                        Localizer::get("Toast_ElevatedOn").to_string()
                     } else {
-                        "Elevated autostart removed".to_string()
+                        Localizer::get("Toast_ElevatedOff").to_string()
                     });
                 }
                 Err(err) => {
@@ -1155,12 +1239,15 @@ impl RustyEditorApp {
             *dirty = true;
         }
         *dirty |= ui
-            .checkbox(&mut cfg.start_minimized_to_tray, "Start minimized to tray")
+            .checkbox(
+                &mut cfg.start_minimized_to_tray,
+                Localizer::get("Ui_StartMinimized"),
+            )
             .changed();
         *dirty |= ui
             .checkbox(
                 &mut cfg.minimize_to_tray_on_close,
-                "Minimize to tray on close (frees GUI RAM)",
+                Localizer::get("Ui_MinimizeOnClose"),
             )
             .changed();
     }
