@@ -308,6 +308,7 @@
   "Updater_CheckNow": "Check for updates",
   "Updater_Checking": "Checking GitHub Releases...",
   "Updater_CurrentVersion": "Version: v{0} ({1})",
+  "Updater_Dismiss": "Dismiss",
   "Updater_Downloading": "Downloading v{0}: {1} / {2} MB ({3}%)",
   "Updater_Error": "Update error: {0}",
   "Updater_IncludePrereleases": "Include pre-release (beta) versions",
@@ -319,11 +320,13 @@
   "Updater_NeverChecked": "Never",
   "Updater_OpenGitHub": "Open on GitHub",
   "Updater_ReleaseNotes": "Release Notes",
+  "Updater_Retry": "Retry",
   "Updater_SectionTitle": "Application Updates",
   "Updater_SkipVersion": "Skip",
   "Updater_UpToDate": "RustyEngine is up to date",
   "Updater_UpdateNow": "Update Now",
   "Updater_VerifySha256": "Verification: SHA-256 (HTTPS GitHub Releases)",
   "Updater_VerifySigned": "Verification: Ed25519 signature + SHA-256",
-  "Updater_Verifying": "Verifying checksum & signature for v{0}..."
+  "Updater_VerifyingSha256": "Verifying SHA-256 checksum for v{0}...",
+  "Updater_VerifyingSigned": "Verifying Ed25519 signature & SHA-256 for v{0}..."
 }

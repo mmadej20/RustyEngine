@@ -545,7 +545,12 @@ impl eframe::App for RustyEditorApp {
                     egui::Frame::group(ui.style())
                         .fill(Color32::from_rgb(24, 38, 52))
                         .show(ui, |ui| {
-                            ui.label(Localizer::format("Updater_Verifying", &[version]));
+                            let key = if self.snapshot.release_signing_enforced {
+                                "Updater_VerifyingSigned"
+                            } else {
+                                "Updater_VerifyingSha256"
+                            };
+                            ui.label(Localizer::format(key, &[version]));
                         });
                 }
                 UpdateStatus::LaunchingInstaller { version } => {
@@ -554,6 +559,25 @@ impl eframe::App for RustyEditorApp {
                         .fill(Color32::from_rgb(24, 48, 34))
                         .show(ui, |ui| {
                             ui.label(Localizer::format("Updater_Launching", &[version]));
+                        });
+                }
+                UpdateStatus::Error(err) => {
+                    ui.add_space(4.0);
+                    egui::Frame::group(ui.style())
+                        .fill(Color32::from_rgb(56, 24, 24))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.colored_label(
+                                    Color32::from_rgb(255, 130, 130),
+                                    Localizer::format("Updater_Error", &[err]),
+                                );
+                                if ui.button(Localizer::get("Updater_Retry")).clicked() {
+                                    self.send_command(IpcCommand::CheckForUpdates);
+                                }
+                                if ui.button(Localizer::get("Updater_Dismiss")).clicked() {
+                                    self.send_command(IpcCommand::DismissUpdateError);
+                                }
+                            });
                         });
                 }
                 _ => {}

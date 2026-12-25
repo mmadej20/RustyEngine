@@ -39,6 +39,7 @@ pub enum IpcCommand {
     DownloadAndInstallUpdate,
     CancelUpdateDownload,
     SkipUpdateVersion(String),
+    DismissUpdateError,
     RequestQuit,
 }
 

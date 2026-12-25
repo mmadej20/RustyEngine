@@ -23,6 +23,17 @@ if (-not $Version) {
 }
 $cleanVer = $Version.TrimStart('v')
 
+# On release tag builds (vX.Y.Z), enforce exact parity with Cargo.toml so the updater never loops!
+if ($Version -match '^v\d+\.\d+\.\d+') {
+    $cargoToml = Get-Content (Join-Path $root 'Cargo.toml') -Raw
+    if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+        $cargoVer = $Matches[1]
+        if ($cargoVer -ne $cleanVer) {
+            throw "Release tag version ($cleanVer) does not match Cargo.toml workspace version ($cargoVer)."
+        }
+    }
+}
+
 $pawnIoVersion = '2.2.0'
 $pawnIoSha256 = '1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032'
 $pawnIoModulesVersion = '0.2.12'
@@ -107,22 +118,11 @@ if (-not $SkipInstaller) {
     }
 }
 
-# 3. SHA256SUMS.txt (+ optional Ed25519 signature SHA256SUMS.txt.sig)
+# 3. SHA256SUMS.txt (UTF-8 without BOM; Ed25519 signing runs separately in the isolated release job)
 $sumsPath = Join-Path $dist 'SHA256SUMS.txt'
-Get-ChildItem $dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' -and $_.Name -ne 'SHA256SUMS.txt.sig' } | ForEach-Object {
+$sumLines = @(Get-ChildItem $dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' -and $_.Name -ne 'SHA256SUMS.txt.sig' } | Sort-Object Name | ForEach-Object {
     "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
-} | Out-File $sumsPath -Encoding ascii
-
-if ($env:RUSTY_ENGINE_SIGNING_KEY) {
-    $probeExe = Join-Path $targetRelease 'rusty-engine-probe.exe'
-    $sigPath = Join-Path $dist 'SHA256SUMS.txt.sig'
-    Write-Host "Signing SHA256SUMS.txt with Ed25519 release key..."
-    & $probeExe --sign-file $sumsPath --out $sigPath
-    if ($LASTEXITCODE -ne 0) { throw "Ed25519 signing failed with exit code $LASTEXITCODE" }
-    if ($env:RUSTY_ENGINE_RELEASE_PUBKEY) {
-        & $probeExe --verify-sig $sumsPath --sig $sigPath --pubkey $env:RUSTY_ENGINE_RELEASE_PUBKEY
-        if ($LASTEXITCODE -ne 0) { throw "Ed25519 self-verification failed with exit code $LASTEXITCODE" }
-    }
-}
+})
+[System.IO.File]::WriteAllLines($sumsPath, $sumLines, [System.Text.UTF8Encoding]::new($false))
 
 Get-ChildItem $dist | Select-Object Name, Length

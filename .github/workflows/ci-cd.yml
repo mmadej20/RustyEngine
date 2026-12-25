@@ -46,7 +46,6 @@ jobs:
         shell: pwsh
         env:
           RUSTY_ENGINE_RELEASE_PUBKEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
-          RUSTY_ENGINE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
         run: |
           $ver = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "dev-$($env:GITHUB_SHA.Substring(0,7))" }
           ./scripts/package.ps1 -Version $ver
@@ -56,6 +55,12 @@ jobs:
         with:
           name: rusty-engine-packages
           path: publish/dist/*
+
+      - name: Upload signing helper (probe CLI)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rusty-engine-probe-bin
+          path: target/release/rusty-engine-probe.exe
 
   release:
     needs: build-and-test
@@ -70,6 +75,32 @@ jobs:
         with:
           name: rusty-engine-packages
           path: dist
+
+      - name: Download probe signing helper
+        uses: actions/download-artifact@v4
+        with:
+          name: rusty-engine-probe-bin
+          path: tools
+
+      - name: Sign SHA256SUMS.txt with Ed25519 (isolated tag-only step)
+        shell: pwsh
+        env:
+          RUSTY_ENGINE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY }}
+          RUSTY_ENGINE_RELEASE_PUBKEY: ${{ vars.RELEASE_SIGNING_PUBLIC_KEY }}
+        run: |
+          $hasPriv = -not [string]::IsNullOrWhiteSpace($env:RUSTY_ENGINE_SIGNING_KEY)
+          $hasPub  = -not [string]::IsNullOrWhiteSpace($env:RUSTY_ENGINE_RELEASE_PUBKEY)
+          if ($hasPriv -xor $hasPub) {
+            throw "Misconfigured release signing: both RELEASE_SIGNING_PRIVATE_KEY (secret) and RELEASE_SIGNING_PUBLIC_KEY (variable) must be set together."
+          }
+          if ($hasPriv -and $hasPub) {
+            & ./tools/rusty-engine-probe.exe --sign-file dist/SHA256SUMS.txt --out dist/SHA256SUMS.txt.sig
+            if ($LASTEXITCODE -ne 0) { throw "Ed25519 signing failed" }
+            & ./tools/rusty-engine-probe.exe --verify-sig dist/SHA256SUMS.txt --sig dist/SHA256SUMS.txt.sig --pubkey $env:RUSTY_ENGINE_RELEASE_PUBKEY
+            if ($LASTEXITCODE -ne 0) { throw "Ed25519 self-verification failed" }
+          } else {
+            Write-Host "Ed25519 signing keys not configured; publishing SHA256SUMS.txt without .sig."
+          }
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

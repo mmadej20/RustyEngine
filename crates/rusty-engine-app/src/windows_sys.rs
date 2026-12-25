@@ -581,24 +581,116 @@ mod win_impl {
         Err("Unable to resolve admin-only %SystemRoot%\\Temp directory.".to_string())
     }
 
-    /// Launches an executable elevated via UAC (`ShellExecuteExW("runas")`) without waiting for it to exit.
-    /// Returns `Err` immediately if UAC is cancelled or spawning fails.
-    pub fn launch_elevated_no_wait(file: &str, params: &str) -> Result<(), String> {
+    /// Creates a new directory with a protected admin-only DACL (`D:P(A;OICI;GA;;;BA)(A;OICI;GA;;;SY)`),
+    /// stripping inherited `BUILTIN\Users` write/append rights from `%SystemRoot%\Temp`.
+    pub fn create_admin_only_dir(path: &Path) -> Result<(), String> {
+        use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+
+        let sddl = to_wide("D:P(A;OICI;GA;;;BA)(A;OICI;GA;;;SY)");
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .map_err(|e| format!("Failed creating protected admin DACL: {e}"))?;
+        }
+        struct SdGuard(PSECURITY_DESCRIPTOR);
+        impl Drop for SdGuard {
+            fn drop(&mut self) {
+                if !self.0.0.is_null() {
+                    unsafe {
+                        let _ = LocalFree(HLOCAL(self.0.0));
+                    }
+                }
+            }
+        }
+        let _sd_guard = SdGuard(sd);
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let w_path = to_wide(&path.to_string_lossy());
+        unsafe {
+            CreateDirectoryW(PCWSTR(w_path.as_ptr()), Some(&sa))
+                .map_err(|e| format!("Failed creating protected staging directory: {e}"))
+        }
+    }
+
+    /// Signals a running RustyEngine daemon in the current logon session to exit cleanly
+    /// (used by the elevated `--apply-per-machine-update` helper right after Inno Setup launches).
+    pub fn signal_existing_instance_exit() {
+        let e_name = to_wide(EXIT_EVENT_NAME);
+        unsafe {
+            if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(e_name.as_ptr())) {
+                let _ = SetEvent(ev);
+                let _ = CloseHandle(ev);
+            }
+        }
+    }
+
+    /// Launches an executable elevated via UAC (`ShellExecuteExW("runas")`) and waits for it to exit
+    /// while periodically polling `running` so daemon shutdown is never blocked.
+    /// Initializes STA COM on worker threads as required by `ShellExecuteExW`.
+    /// Returns `Err` immediately if UAC is cancelled or spawning fails, `Ok(Some(code))` when the
+    /// elevated process exits, or `Ok(None)` if `running` became false while waiting.
+    pub fn launch_elevated_and_wait_interruptible(
+        file: &str,
+        params: &str,
+        running: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<u32>, String> {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+        };
+
+        struct ComStaGuard(bool);
+        impl Drop for ComStaGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let com_hr =
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        let _com_guard = ComStaGuard(com_hr.is_ok());
+
         let verb = to_wide("runas");
         let w_file = to_wide(file);
         let w_params = to_wide(params);
         let mut sei = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_NOASYNC,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
             lpVerb: PCWSTR(verb.as_ptr()),
             lpFile: PCWSTR(w_file.as_ptr()),
             lpParameters: PCWSTR(w_params.as_ptr()),
-            nShow: SW_SHOWNORMAL.0,
+            nShow: SW_HIDE.0,
             ..Default::default()
         };
         unsafe {
             ShellExecuteExW(&mut sei)
-                .map_err(|_| "Elevation cancelled or failed to launch installer.".to_string())
+                .map_err(|_| "Elevation cancelled or failed to launch updater.".to_string())?;
+            if sei.hProcess.is_invalid() {
+                return Err("Elevated updater process handle was unavailable.".to_string());
+            }
+            let proc = OwnedHandle(sei.hProcess);
+            loop {
+                if !running.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                let wait = WaitForSingleObject(proc.0, 150);
+                if wait == WAIT_OBJECT_0 {
+                    let mut exit_code = u32::MAX;
+                    GetExitCodeProcess(proc.0, &mut exit_code)
+                        .map_err(|e| format!("Failed reading elevated updater exit code: {e}"))?;
+                    return Ok(Some(exit_code));
+                }
+            }
         }
     }
 
@@ -882,7 +974,15 @@ mod win_impl {
     pub fn admin_temp_dir() -> Result<PathBuf, String> {
         Ok(std::env::temp_dir())
     }
-    pub fn launch_elevated_no_wait(_file: &str, _params: &str) -> Result<(), String> {
+    pub fn create_admin_only_dir(path: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(path).map_err(|e| e.to_string())
+    }
+    pub fn signal_existing_instance_exit() {}
+    pub fn launch_elevated_and_wait_interruptible(
+        _file: &str,
+        _params: &str,
+        _running: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<u32>, String> {
         Err("Elevated launch is supported on Windows only".to_string())
     }
     pub fn wait_for_pid_exit(_pid: u32, _timeout_ms: u32) {}

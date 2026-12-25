@@ -1,11 +1,15 @@
-//! Native Windows in-app updater (Phases 1–5):
+//! Native Windows in-app updater (Phases 1–5, security-hardened):
 //! - Zero-bloat HTTPS via WinHTTP (Schannel TLS 1.2/1.3, automatic Windows proxy, 0 B idle RAM)
+//! - Correct child-before-parent WinHTTP handle drop order (`req` -> `conn` -> `session`)
 //! - Manual redirect handling with strict GitHub HTTPS host allowlist on every hop
 //! - Mandatory `SHA256SUMS.txt` verification + mandatory Ed25519 signature verification when
 //!   `RUSTY_ENGINE_RELEASE_PUBKEY` is compiled in (fail-closed)
-//! - Seamless Inno Setup 6 upgrade (`/VERYSILENT /WAITPID=<pid> /RELAUNCHAFTERUPDATE`)
-//! - Safe Portable ZIP auto-replace (`zip` extraction with Zip-Slip & size guards, `--apply-portable-update`,
-//!   `.old` atomic swap + rollback, safe staging cleanup)
+//! - Zero-TOCTOU Per-Machine upgrade: non-elevated callers elevate the protected Program Files
+//!   `RustyEngine.exe --apply-per-machine-update` directly (never elevating user-writable downloads),
+//!   and elevated staging uses a protected admin-only DACL (`D:P(A;OICI;GA;;;BA)(A;OICI;GA;;;SY)`).
+//! - Seamless Inno Setup 6 upgrade (`/VERYSILENT /RELAUNCHAFTERUPDATE` or `/RELAUNCHELEVATED`)
+//! - Safe Portable ZIP auto-replace (strict allowlist extraction with Zip-Slip, Windows reserved-name,
+//!   symlink, and size guards; same-volume `.new` -> `.old` atomic swap with rollback; safe cleanup).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -28,7 +32,8 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_ZIP_ENTRIES: usize = 256;
 const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 150 * 1024 * 1024; // 150 MiB
 
-/// Files permitted to be replaced during Portable ZIP auto-update (never touches unrelated user files).
+/// Files permitted to be extracted and replaced during Portable ZIP auto-update
+/// (never extracts or touches unrelated files).
 const PORTABLE_ALLOWED_REL_PATHS: &[&str] = &[
     "RustyEngine.exe",
     "rusty-engine-probe.exe",
@@ -43,13 +48,8 @@ const PORTABLE_ALLOWED_REL_PATHS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub enum CheckOutcome {
     NotModified,
-    UpToDate {
-        etag: Option<String>,
-    },
-    Available {
-        release: Box<ReleaseInfo>,
-        etag: Option<String>,
-    },
+    UpToDate { etag: Option<String> },
+    Available { release: Box<ReleaseInfo> },
 }
 
 #[derive(Debug, Clone)]
@@ -70,6 +70,18 @@ fn normalize_dir_for_cmp(p: &Path) -> String {
         .trim_end_matches(['\\', '/'])
         .replace('/', "\\")
         .to_ascii_lowercase()
+}
+
+fn sanitize_inno_dir_arg(dir: &Path) -> Result<String, String> {
+    let raw = dir.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw)
+        .trim_end_matches(['\\', '/']);
+    if stripped.is_empty() || stripped.contains(['"', '\r', '\n', '\0']) {
+        return Err("Application directory path contains unsafe characters".to_string());
+    }
+    Ok(stripped.to_string())
 }
 
 /// Detects whether the running `RustyEngine.exe` was installed via Inno Setup (Per-Machine / Per-User)
@@ -94,7 +106,6 @@ pub fn detect_install_mode() -> InstallMode {
         return InstallMode::InstalledPerUser;
     }
 
-    // Fallback: check for Inno Setup uninstaller next to our executable
     if exe_dir.join("unins000.exe").is_file() {
         if windows_sys::is_exe_in_protected_install_dir(&exe) {
             return InstallMode::InstalledPerMachine;
@@ -115,35 +126,37 @@ fn local_updates_root() -> PathBuf {
 }
 
 /// Creates a fresh unique staging directory.
-/// When running elevated as Administrator, stages strictly under admin-only `%SystemRoot%\Temp`
-/// (fail-closed) so a non-admin local process can never tamper with the downloaded installer.
+/// When running elevated as Administrator, creates the staging directory under `%SystemRoot%\Temp`
+/// with an explicit protected admin-only DACL (`D:P(A;OICI;GA;;;BA)(A;OICI;GA;;;SY)`) so non-admin
+/// processes cannot write into or race the staging directory.
 fn create_staging_dir() -> Result<PathBuf, String> {
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let dir = if windows_sys::is_running_as_administrator() {
-        windows_sys::admin_temp_dir()?.join(format!("RustyEngine-update-{id}"))
+    if windows_sys::is_running_as_administrator() {
+        let dir = windows_sys::admin_temp_dir()?.join(format!("RustyEngine-update-{id}"));
+        windows_sys::create_admin_only_dir(&dir)?;
+        Ok(dir)
     } else {
-        local_updates_root().join(id)
-    };
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create staging directory: {e}"))?;
-    Ok(dir)
+        let dir = local_updates_root().join(id);
+        fs::create_dir_all(&dir).map_err(|e| format!("Failed to create staging directory: {e}"))?;
+        Ok(dir)
+    }
 }
 
-/// Returns true ONLY if `candidate` resolves inside one of our own update staging locations.
-/// Prevents `--cleanup-update-dir` from ever being abused to delete arbitrary user folders.
-fn is_safe_cleanup_dir(candidate: &Path) -> bool {
-    let Ok(canon) = fs::canonicalize(candidate) else {
-        return false;
-    };
-    if !canon.is_dir() {
-        return false;
+/// Returns the canonicalized path ONLY if `candidate` is a real (non-symlink) directory strictly
+/// inside one of our own update staging roots. Prevents `--cleanup-update-dir` abuse.
+fn validated_cleanup_dir(candidate: &Path) -> Option<PathBuf> {
+    let meta = fs::symlink_metadata(candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return None;
     }
+    let canon = fs::canonicalize(candidate).ok()?;
     let canon_norm = normalize_dir_for_cmp(&canon);
 
     let local_root = local_updates_root();
     if let Ok(local_canon) = fs::canonicalize(&local_root) {
         let prefix = format!("{}\\", normalize_dir_for_cmp(&local_canon));
         if canon_norm.starts_with(&prefix) && canon_norm.len() > prefix.len() {
-            return true;
+            return Some(canon);
         }
     }
 
@@ -155,46 +168,75 @@ fn is_safe_cleanup_dir(candidate: &Path) -> bool {
             normalize_dir_for_cmp(&admin_canon)
         );
         if canon_norm.starts_with(&prefix) && canon_norm.len() > prefix.len() {
-            return true;
+            return Some(canon);
         }
     }
 
-    false
+    None
 }
 
-/// Cleans up an explicit post-update staging directory (strictly validated), any leftover
-/// `RustyEngine.exe.old` next to the running executable, and stale staging directories > 24h old.
+fn sweep_stale_dirs_in(root: &Path, name_prefix: Option<&str>, cutoff: Duration) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        // Never follow symlinks or NTFS junctions during cleanup.
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        if let Some(prefix) = name_prefix {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !name.starts_with(prefix) {
+                continue;
+            }
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && let Ok(modified) = meta.modified()
+            && SystemTime::now()
+                .duration_since(modified)
+                .is_ok_and(|age| age >= cutoff)
+        {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Cleans up an explicit post-update staging directory (strictly validated + brief retry for
+/// exiting portable helper), any leftover `RustyEngine.exe.old`, and stale >24h staging directories
+/// (including `%SystemRoot%\Temp\RustyEngine-update-*` when running elevated).
 pub fn cleanup_stale_update_dirs(explicit_cleanup_dir: Option<&Path>) {
     if let Some(dir) = explicit_cleanup_dir
-        && is_safe_cleanup_dir(dir)
+        && let Some(valid_canon) = validated_cleanup_dir(dir)
     {
-        let _ = fs::remove_dir_all(dir);
+        for _ in 0..10 {
+            if fs::remove_dir_all(&valid_canon).is_ok() || !valid_canon.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let old_exe = dir.join("RustyEngine.exe.old");
-        if old_exe.is_file() {
-            let _ = fs::remove_file(old_exe);
+        for leftover in ["RustyEngine.exe.old", "RustyEngine.exe.new"] {
+            let candidate = dir.join(leftover);
+            if fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_file()) {
+                let _ = fs::remove_file(candidate);
+            }
         }
     }
 
     let cutoff = Duration::from_secs(24 * 60 * 60);
-    let root = local_updates_root();
-    if let Ok(entries) = fs::read_dir(&root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir()
-                && let Ok(meta) = entry.metadata()
-                && let Ok(modified) = meta.modified()
-                && SystemTime::now()
-                    .duration_since(modified)
-                    .is_ok_and(|age| age >= cutoff)
-            {
-                let _ = fs::remove_dir_all(&path);
-            }
-        }
+    sweep_stale_dirs_in(&local_updates_root(), None, cutoff);
+    if windows_sys::is_running_as_administrator()
+        && let Ok(admin_tmp) = windows_sys::admin_temp_dir()
+    {
+        sweep_stale_dirs_in(&admin_tmp, Some("rustyengine-update-"), cutoff);
     }
 }
 
@@ -234,7 +276,6 @@ pub fn check_for_updates(
             )? {
                 Some(release) => Ok(CheckOutcome::Available {
                     release: Box::new(release),
-                    etag,
                 }),
                 None => Ok(CheckOutcome::UpToDate { etag }),
             }
@@ -244,7 +285,7 @@ pub fn check_for_updates(
 
 /// Downloads `SHA256SUMS.txt`, verifies its Ed25519 signature (mandatory when a release public key
 /// is compiled in), streams the release asset to a fresh staging directory while verifying SHA-256,
-/// and extracts the ZIP safely in Portable mode.
+/// and extracts allowlisted files safely in Portable mode.
 pub fn download_and_verify_update<F>(
     release: &ReleaseInfo,
     install_mode: InstallMode,
@@ -257,6 +298,10 @@ where
 {
     let staging_dir = create_staging_dir()?;
     let result = (|| -> Result<VerifiedUpdatePayload, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Update cancelled".to_string());
+        }
+
         // 1. Download SHA256SUMS.txt (mandatory, fail-closed)
         let sums_bytes = match winhttp::fetch_bytes(
             &release.checksums_url,
@@ -316,6 +361,10 @@ where
             &mut on_progress,
         )?;
 
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Update cancelled".to_string());
+        }
+
         // 4. Verify SHA-256 (fail-closed)
         on_verifying();
         if actual_sha256 != expected_sha256 {
@@ -333,7 +382,10 @@ where
             })
         } else {
             let extracted_dir = staging_dir.join("extracted");
-            extract_portable_zip_safely(&asset_path, &extracted_dir)?;
+            extract_portable_zip_safely(&asset_path, &extracted_dir, cancel)?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Update cancelled".to_string());
+            }
             let staged_exe = extracted_dir.join("RustyEngine.exe");
             if !staged_exe.is_file() {
                 return Err("Portable update archive is missing RustyEngine.exe".to_string());
@@ -354,9 +406,74 @@ where
     result
 }
 
-/// Safely extracts a Portable ZIP archive into `dest_dir` with strict Zip-Slip, symlink,
-/// entry-count, and uncompressed-size protections.
-pub fn extract_portable_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+fn is_windows_reserved_component(part: &str) -> bool {
+    if part.is_empty() || part.ends_with(['.', ' ']) || part.contains(':') {
+        return true;
+    }
+    let stem = part.split('.').next().unwrap_or(part).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn canonical_portable_rel_path(rel_path: &Path) -> Result<Option<&'static str>, String> {
+    let mut parts = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(os) => {
+                let s = os
+                    .to_str()
+                    .ok_or_else(|| "Non-UTF-8 filename in update archive".to_string())?;
+                if is_windows_reserved_component(s) {
+                    return Err(format!("Rejected unsafe Windows filename '{s}' in archive"));
+                }
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("Rejected path traversal component in update archive".to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let normalized = parts.join("/");
+    Ok(PORTABLE_ALLOWED_REL_PATHS
+        .iter()
+        .copied()
+        .find(|&allowed| allowed.eq_ignore_ascii_case(&normalized)))
+}
+
+/// Safely extracts ONLY allowlisted Portable release files into `dest_dir` with strict Zip-Slip,
+/// Windows reserved-name, symlink, entry-count, cancellation, and uncompressed-size protections.
+pub fn extract_portable_zip_safely(
+    zip_path: &Path,
+    dest_dir: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let file = File::open(zip_path).map_err(|e| format!("Failed to open update archive: {e}"))?;
     let mut archive =
         zip::ZipArchive::new(file).map_err(|e| format!("Invalid update ZIP archive: {e}"))?;
@@ -373,6 +490,9 @@ pub fn extract_portable_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<(
     let mut buf = [0u8; 64 * 1024];
 
     for i in 0..archive.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Update cancelled".to_string());
+        }
         let mut entry = archive
             .by_index(i)
             .map_err(|e| format!("Failed reading ZIP entry #{i}: {e}"))?;
@@ -384,22 +504,18 @@ pub fn extract_portable_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<(
         let Some(rel_path) = entry.enclosed_name() else {
             return Err("Rejected unsafe path traversal entry in update archive".to_string());
         };
-        if rel_path.components().any(|c| {
-            matches!(
-                c,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        }) {
-            return Err("Rejected non-relative path in update archive".to_string());
-        }
-
-        let out_path = dest_dir.join(&rel_path);
         if entry.is_dir() {
-            fs::create_dir_all(&out_path)
-                .map_err(|e| format!("Failed creating directory '{}': {e}", out_path.display()))?;
+            // Still validate directory components against traversal/reserved names.
+            let _ = canonical_portable_rel_path(&rel_path)?;
             continue;
         }
 
+        // Only extract files explicitly listed in PORTABLE_ALLOWED_REL_PATHS.
+        let Some(allowed_rel) = canonical_portable_rel_path(&rel_path)? else {
+            continue;
+        };
+
+        let out_path = dest_dir.join(allowed_rel);
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed creating parent dir '{}': {e}", parent.display()))?;
@@ -412,6 +528,9 @@ pub fn extract_portable_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<(
             .map_err(|e| format!("Failed creating '{}': {e}", out_path.display()))?;
 
         loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Update cancelled".to_string());
+            }
             let n = entry
                 .read(&mut buf)
                 .map_err(|e| format!("Failed decompressing '{}': {e}", rel_path.display()))?;
@@ -428,14 +547,101 @@ pub fn extract_portable_zip_safely(zip_path: &Path, dest_dir: &Path) -> Result<(
                 .write_all(&buf[..n])
                 .map_err(|e| format!("Failed writing '{}': {e}", out_path.display()))?;
         }
+        out_file
+            .sync_all()
+            .map_err(|e| format!("Failed flushing '{}': {e}", out_path.display()))?;
     }
 
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElevatedUpdateOutcome {
+    LaunchedInstaller,
+    UpToDate,
+}
+
+/// Exit code returned by `--apply-per-machine-update` when no newer release is available.
+pub const ELEVATED_UPDATE_UP_TO_DATE_EXIT_CODE: i32 = 2;
+
+/// C1 security fix: when a Per-Machine (Program Files) install is currently running non-elevated,
+/// NEVER download an installer into user-writable `%LOCALAPPDATA%` and elevate it.
+/// Instead, elevate our own protected `RustyEngine.exe --apply-per-machine-update` directly so
+/// fetching, Ed25519/SHA-256 verification, and staging all occur above the privilege boundary.
+pub fn launch_elevated_per_machine_self_update(
+    include_prereleases: bool,
+    running: &AtomicBool,
+) -> Result<Option<u32>, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if !windows_sys::is_exe_in_protected_install_dir(&exe) {
+        return Err(
+            "Per-machine elevated update requires RustyEngine to reside in Program Files."
+                .to_string(),
+        );
+    }
+    let params = if include_prereleases {
+        "--apply-per-machine-update --include-prereleases"
+    } else {
+        "--apply-per-machine-update"
+    };
+    windows_sys::launch_elevated_and_wait_interruptible(&exe.to_string_lossy(), params, running)
+}
+
+/// Runs inside the elevated `C:\Program Files\RustyEngine\RustyEngine.exe --apply-per-machine-update`
+/// helper spawned via UAC from a non-elevated Per-Machine daemon.
+pub fn run_elevated_per_machine_update(
+    include_prereleases: bool,
+) -> Result<ElevatedUpdateOutcome, String> {
+    if !windows_sys::is_running_as_administrator() {
+        return Err("--apply-per-machine-update requires Administrator privileges".to_string());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    if !windows_sys::is_exe_in_protected_install_dir(&exe) {
+        return Err("Refusing elevated update outside Program Files".to_string());
+    }
+
+    let cancel = AtomicBool::new(false);
+    let outcome = check_for_updates(
+        InstallMode::InstalledPerMachine,
+        include_prereleases,
+        None,
+        None,
+        true,
+        &cancel,
+    )?;
+    let release = match outcome {
+        CheckOutcome::Available { release } => release,
+        _ => return Ok(ElevatedUpdateOutcome::UpToDate),
+    };
+
+    let payload = download_and_verify_update(
+        &release,
+        InstallMode::InstalledPerMachine,
+        &cancel,
+        |_, _| {},
+        || {},
+    )?;
+
+    // Pass /RELAUNCHAFTERUPDATE (runasoriginaluser); note that when Setup is launched from an
+    // already-elevated helper it inherits the current token for the relaunched session, while
+    // direct/per-user launches preserve the pre-UAC user token.
+    if let Err(err) = launch_verified_update(&payload, false) {
+        let _ = fs::remove_dir_all(&payload.staging_dir);
+        return Err(err);
+    }
+    // Signal the non-elevated daemon to shut down cleanly only AFTER verified Setup has launched.
+    windows_sys::signal_existing_instance_exit();
+    Ok(ElevatedUpdateOutcome::LaunchedInstaller)
+}
+
 /// Launches the verified installer (Inno Setup 6) or Portable self-updater BEFORE the daemon exits.
-/// If launching fails (e.g., user declines UAC), returns `Err` so the daemon stays alive cleanly!
-pub fn launch_verified_update(payload: &VerifiedUpdatePayload) -> Result<(), String> {
+/// `relaunch_elevated`: true only if the running daemon was already elevated as Administrator.
+/// Note: Non-elevated Per-Machine installs MUST go through `launch_elevated_per_machine_self_update`
+/// instead of calling this directly (prevents pre-UAC `%LOCALAPPDATA%` TOCTOU LPE).
+pub fn launch_verified_update(
+    payload: &VerifiedUpdatePayload,
+    relaunch_elevated: bool,
+) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let app_dir = exe
         .parent()
@@ -444,38 +650,38 @@ pub fn launch_verified_update(payload: &VerifiedUpdatePayload) -> Result<(), Str
 
     match payload.install_mode {
         InstallMode::InstalledPerMachine | InstallMode::InstalledPerUser => {
+            if payload.install_mode == InstallMode::InstalledPerMachine
+                && !windows_sys::is_running_as_administrator()
+            {
+                return Err(
+                    "Refusing to elevate a user-staged installer; use --apply-per-machine-update."
+                        .to_string(),
+                );
+            }
             let scope_flag = if payload.install_mode == InstallMode::InstalledPerMachine {
                 "/ALLUSERS"
             } else {
                 "/CURRENTUSER"
             };
-            let dir_str = app_dir.to_string_lossy();
-            let args_str = format!(
-                "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /CLOSEAPPLICATIONS {scope_flag} \"/DIR={dir_str}\" /RELAUNCHAFTERUPDATE"
-            );
-
-            if payload.install_mode == InstallMode::InstalledPerMachine
-                && !windows_sys::is_running_as_administrator()
-            {
-                windows_sys::launch_elevated_no_wait(
-                    &payload.launch_target.to_string_lossy(),
-                    &args_str,
-                )?;
+            let relaunch_flag = if relaunch_elevated {
+                "/RELAUNCHELEVATED"
             } else {
-                Command::new(&payload.launch_target)
-                    .args([
-                        "/VERYSILENT",
-                        "/SUPPRESSMSGBOXES",
-                        "/NORESTART",
-                        "/SP-",
-                        "/CLOSEAPPLICATIONS",
-                        scope_flag,
-                        &format!("/DIR={dir_str}"),
-                        "/RELAUNCHAFTERUPDATE",
-                    ])
-                    .spawn()
-                    .map_err(|e| format!("Failed to launch installer: {e}"))?;
-            }
+                "/RELAUNCHAFTERUPDATE"
+            };
+            let dir_str = sanitize_inno_dir_arg(app_dir)?;
+            Command::new(&payload.launch_target)
+                .args([
+                    "/VERYSILENT",
+                    "/SUPPRESSMSGBOXES",
+                    "/NORESTART",
+                    "/SP-",
+                    "/CLOSEAPPLICATIONS",
+                    scope_flag,
+                    &format!("/DIR={dir_str}"),
+                    relaunch_flag,
+                ])
+                .spawn()
+                .map_err(|e| format!("Failed to launch installer: {e}"))?;
             Ok(())
         }
         InstallMode::Portable => {
@@ -503,8 +709,8 @@ pub fn launch_verified_update(payload: &VerifiedUpdatePayload) -> Result<(), Str
 }
 
 /// Phase 4: Executes inside the newly extracted `RustyEngine.exe --apply-portable-update ...` process.
-/// Waits for the old daemon PID to exit, swaps allowlisted release files with rollback protection
-/// for `RustyEngine.exe`, and relaunches the updated binary with `--minimized --cleanup-update-dir`.
+/// Waits for the old daemon PID to exit, swaps allowlisted release files with same-volume atomic
+/// rollback protection, and relaunches the updated binary (or old binary on failure!).
 pub fn apply_portable_update_and_relaunch(
     wait_pid: u32,
     target_dir: &Path,
@@ -512,25 +718,35 @@ pub fn apply_portable_update_and_relaunch(
     staging_dir: Option<&Path>,
 ) -> Result<(), String> {
     if wait_pid > 0 {
-        windows_sys::wait_for_pid_exit(wait_pid, 10_000);
+        windows_sys::wait_for_pid_exit(wait_pid, 15_000);
     }
 
-    apply_portable_files_swap(source_dir, target_dir)?;
-
-    let updated_exe = target_dir.join("RustyEngine.exe");
-    let mut cmd = Command::new(&updated_exe);
+    let swap_res = apply_portable_files_swap(source_dir, target_dir);
+    let target_exe = target_dir.join("RustyEngine.exe");
+    let mut cmd = Command::new(&target_exe);
     cmd.arg("--minimized");
     if let Some(staging) = staging_dir {
         cmd.args(["--cleanup-update-dir", &staging.to_string_lossy()]);
     }
-    cmd.spawn()
-        .map_err(|e| format!("Updated binary copied, but relaunch failed: {e}"))?;
-    Ok(())
+    let _ = cmd.spawn();
+    swap_res
+}
+
+fn ensure_not_symlink(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("Refusing to traverse symlink '{}'", path.display()))
+        }
+        Ok(_) | Err(_) => Ok(()),
+    }
 }
 
 /// Replaces only allowlisted RustyEngine release files in `target_dir` from `source_dir`,
-/// atomically swapping `RustyEngine.exe` via `.old` with automatic rollback on failure.
+/// staging `RustyEngine.exe.new` on the target volume first so rename + rollback is atomic
+/// even across drives (`C:` staging -> `D:` portable), while rejecting symlinks/junctions.
 pub fn apply_portable_files_swap(source_dir: &Path, target_dir: &Path) -> Result<(), String> {
+    ensure_not_symlink(source_dir)?;
+    ensure_not_symlink(target_dir)?;
     if !source_dir.is_dir() || !target_dir.is_dir() {
         return Err("Source or target directory does not exist".to_string());
     }
@@ -542,17 +758,37 @@ pub fn apply_portable_files_swap(source_dir: &Path, target_dir: &Path) -> Result
     if src_canon == dst_canon {
         return Err("Source and target directories must differ".to_string());
     }
-    if !src_canon.join("RustyEngine.exe").is_file() || !dst_canon.join("RustyEngine.exe").is_file()
-    {
+    let new_exe = src_canon.join("RustyEngine.exe");
+    let target_exe = dst_canon.join("RustyEngine.exe");
+    ensure_not_symlink(&new_exe)?;
+    ensure_not_symlink(&target_exe)?;
+    if !new_exe.is_file() || !target_exe.is_file() {
         return Err("Both source and target directories must contain RustyEngine.exe".to_string());
     }
 
-    // 1. Safely swap RustyEngine.exe first (retry rename briefly in case AV holds a transient handle)
-    let target_exe = dst_canon.join("RustyEngine.exe");
+    // 1. Copy new binary to target volume first (`RustyEngine.exe.new`) and sync before renaming old exe!
+    let staged_new_exe = dst_canon.join("RustyEngine.exe.new");
     let backup_exe = dst_canon.join("RustyEngine.exe.old");
-    let new_exe = src_canon.join("RustyEngine.exe");
+    ensure_not_symlink(&staged_new_exe)?;
+    ensure_not_symlink(&backup_exe)?;
+    let _ = fs::remove_file(&staged_new_exe);
     let _ = fs::remove_file(&backup_exe);
 
+    {
+        let mut src_f = File::open(&new_exe).map_err(|e| format!("Failed reading new exe: {e}"))?;
+        let mut dst_f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged_new_exe)
+            .map_err(|e| format!("Failed staging RustyEngine.exe.new: {e}"))?;
+        std::io::copy(&mut src_f, &mut dst_f)
+            .map_err(|e| format!("Failed copying RustyEngine.exe.new: {e}"))?;
+        dst_f
+            .sync_all()
+            .map_err(|e| format!("Failed flushing RustyEngine.exe.new: {e}"))?;
+    }
+
+    // 2. Rename old exe -> .old (retrying briefly for transient AV/OS locks), then same-volume rename .new -> target
     let mut renamed = false;
     for _ in 0..20 {
         if fs::rename(&target_exe, &backup_exe).is_ok() {
@@ -562,28 +798,38 @@ pub fn apply_portable_files_swap(source_dir: &Path, target_dir: &Path) -> Result
         std::thread::sleep(Duration::from_millis(150));
     }
     if !renamed {
+        let _ = fs::remove_file(&staged_new_exe);
         return Err("Timed out waiting for RustyEngine.exe to unlock".to_string());
     }
 
-    if let Err(err) = fs::copy(&new_exe, &target_exe) {
-        // Rollback so the user is never left without a working binary!
+    if let Err(err) = fs::rename(&staged_new_exe, &target_exe) {
         let _ = fs::rename(&backup_exe, &target_exe);
-        return Err(format!("Failed to install updated RustyEngine.exe: {err}"));
+        let _ = fs::remove_file(&staged_new_exe);
+        return Err(format!("Failed activating updated RustyEngine.exe: {err}"));
     }
     let _ = fs::remove_file(&backup_exe);
 
-    // 2. Update remaining allowlisted companion files (never touches unrelated files in target_dir)
+    // 3. Update remaining allowlisted companion files (never traversing symlinks or touching unrelated files)
     for &rel in PORTABLE_ALLOWED_REL_PATHS {
         if rel == "RustyEngine.exe" {
             continue;
         }
         let src_file = src_canon.join(rel);
-        if !src_file.is_file() {
+        if !src_file.is_file() || ensure_not_symlink(&src_file).is_err() {
             continue;
         }
         let dst_file = dst_canon.join(rel);
         if let Some(parent) = dst_file.parent() {
+            if ensure_not_symlink(parent).is_err() {
+                continue;
+            }
             let _ = fs::create_dir_all(parent);
+            if ensure_not_symlink(parent).is_err() {
+                continue;
+            }
+        }
+        if ensure_not_symlink(&dst_file).is_err() {
+            continue;
         }
         let _ = fs::copy(&src_file, &dst_file);
     }
@@ -703,9 +949,11 @@ mod winhttp {
     }
 
     struct OpenedResponse {
-        _session: WinHttpHandle,
-        _conn: WinHttpHandle,
+        // Rust drops struct fields in declaration order (top-to-bottom).
+        // WinHTTP strictly requires closing child handles before parent handles: req -> conn -> session!
         req: WinHttpHandle,
+        _conn: WinHttpHandle,
+        _session: WinHttpHandle,
         etag: Option<String>,
         content_len: Option<u64>,
     }
@@ -803,7 +1051,7 @@ mod winhttp {
                 hdrs.push_str("X-GitHub-Api-Version: 2022-11-28\r\n");
                 if hop == 0
                     && let Some(et) = etag
-                    && !et.contains(['\r', '\n'])
+                    && !et.bytes().any(|b| b < 0x20 || b == 0x7F)
                 {
                     hdrs.push_str(&format!("If-None-Match: {et}\r\n"));
                 }
@@ -827,7 +1075,9 @@ mod winhttp {
                 }
                 let loc = query_header_string(req.0, WINHTTP_QUERY_LOCATION)
                     .ok_or_else(|| format!("Redirect HTTP {status} missing Location header"))?;
-                current_url = if loc.starts_with('/') {
+                current_url = if loc.starts_with("//") {
+                    format!("https:{loc}")
+                } else if loc.starts_with('/') {
                     format!("https://{host}{loc}")
                 } else {
                     loc
@@ -844,9 +1094,9 @@ mod winhttp {
             let resp_etag = query_header_string(req.0, WINHTTP_QUERY_ETAG);
             let content_len = query_content_length(req.0);
             return Ok(Some(OpenedResponse {
-                _session: session,
-                _conn: conn,
                 req,
+                _conn: conn,
+                _session: session,
                 etag: resp_etag,
                 content_len,
             }));
@@ -1019,10 +1269,11 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     #[test]
-    fn extract_portable_zip_rejects_zip_slip_and_extracts_valid_files() {
+    fn extract_portable_zip_rejects_zip_slip_and_reserved_names_and_extracts_allowlisted() {
         let base =
             std::env::temp_dir().join(format!("rusty-zip-test-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&base).unwrap();
+        let cancel = AtomicBool::new(false);
 
         // 1. Malicious Zip-Slip archive must be rejected
         let evil_zip = base.join("evil.zip");
@@ -1034,11 +1285,24 @@ mod tests {
             zw.write_all(b"pwn").unwrap();
             zw.finish().unwrap();
         }
-        let evil_out = base.join("evil_out");
-        assert!(extract_portable_zip_safely(&evil_zip, &evil_out).is_err());
+        assert!(extract_portable_zip_safely(&evil_zip, &base.join("evil_out"), &cancel).is_err());
         assert!(!base.join("escape.txt").exists());
 
-        // 2. Valid portable archive extracts cleanly
+        // 2. Windows reserved device name (CON / NUL) must be rejected
+        let reserved_zip = base.join("reserved.zip");
+        {
+            let f = File::create(&reserved_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("CON.txt", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"bad").unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(
+            extract_portable_zip_safely(&reserved_zip, &base.join("res_out"), &cancel).is_err()
+        );
+
+        // 3. Valid portable archive extracts ONLY allowlisted files
         let ok_zip = base.join("ok.zip");
         {
             let f = File::create(&ok_zip).unwrap();
@@ -1049,10 +1313,13 @@ mod tests {
             zw.start_file("pawnio/AMDFamily17.bin", SimpleFileOptions::default())
                 .unwrap();
             zw.write_all(b"module-bytes").unwrap();
+            zw.start_file("extra_unlisted.dll", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"ignored").unwrap();
             zw.finish().unwrap();
         }
         let ok_out = base.join("ok_out");
-        extract_portable_zip_safely(&ok_zip, &ok_out).unwrap();
+        extract_portable_zip_safely(&ok_zip, &ok_out, &cancel).unwrap();
         assert_eq!(
             fs::read(ok_out.join("RustyEngine.exe")).unwrap(),
             b"new-binary"
@@ -1061,6 +1328,7 @@ mod tests {
             fs::read(ok_out.join("pawnio/AMDFamily17.bin")).unwrap(),
             b"module-bytes"
         );
+        assert!(!ok_out.join("extra_unlisted.dll").exists());
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -1091,7 +1359,17 @@ mod tests {
         assert_eq!(fs::read(dst.join("my_user_notes.txt")).unwrap(), b"keep-me");
         assert!(!dst.join("unlisted.txt").exists());
         assert!(!dst.join("RustyEngine.exe.old").exists());
+        assert!(!dst.join("RustyEngine.exe.new").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sanitize_inno_dir_arg_strips_verbatim_prefix_and_trailing_backslash() {
+        assert_eq!(
+            sanitize_inno_dir_arg(Path::new(r"\\?\C:\Program Files\RustyEngine\")).unwrap(),
+            r"C:\Program Files\RustyEngine"
+        );
+        assert!(sanitize_inno_dir_arg(Path::new(r#"C:\Bad"Dir"#)).is_err());
     }
 }

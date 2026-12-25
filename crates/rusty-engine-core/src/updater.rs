@@ -356,9 +356,10 @@ pub fn select_release_update(
             continue;
         }
 
+        let expected_asset_name = format!("RustyEngine-{ver}{suffix}");
         let Some(asset) = rel.assets.iter().find(|a| {
-            is_safe_asset_filename(&a.name)
-                && a.name.to_ascii_lowercase().ends_with(suffix)
+            a.name == expected_asset_name
+                && is_safe_asset_filename(&a.name)
                 && a.size > 0
                 && a.size <= MAX_DOWNLOAD_BYTES
         }) else {
@@ -366,7 +367,7 @@ pub fn select_release_update(
         };
 
         let Some(checksums) = rel.assets.iter().find(|a| {
-            a.name == CHECKSUMS_ASSET_NAME && a.size > 0 && a.size as usize <= MAX_METADATA_BYTES
+            a.name == CHECKSUMS_ASSET_NAME && a.size > 0 && a.size <= MAX_METADATA_BYTES as u64
         }) else {
             continue;
         };
@@ -383,7 +384,7 @@ pub fn select_release_update(
             .find(|a| {
                 a.name == CHECKSUMS_SIG_ASSET_NAME
                     && a.size > 0
-                    && a.size as usize <= MAX_METADATA_BYTES
+                    && a.size <= MAX_METADATA_BYTES as u64
             })
             .and_then(|a| {
                 validate_github_https_url(&a.browser_download_url)
@@ -444,9 +445,13 @@ pub fn parse_sha256sums(content: &str, expected_filename: &str) -> Option<String
             continue;
         }
         let mut parts = line.splitn(2, char::is_whitespace);
-        let hash = parts.next()?.trim();
-        let file_part = parts.next()?.trim();
-        let file_part = file_part.strip_prefix('*').unwrap_or(file_part).trim();
+        let Some(hash) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(file_raw) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let file_part = file_raw.strip_prefix('*').unwrap_or(file_raw).trim();
         if hash.len() == 64
             && hash.bytes().all(|b| b.is_ascii_hexdigit())
             && file_part == expected_filename
@@ -754,5 +759,52 @@ mod tests {
 
         cfg.auto_check_enabled = false;
         assert!(!should_auto_check(&cfg, now));
+    }
+
+    #[test]
+    fn select_release_rejects_rollback_asset_mismatched_with_tag() {
+        // Attacker tags v9.9.9 but attaches legitimately signed older v2.0.1 asset to attempt downgrade.
+        let rollback_json = r#"{
+            "tag_name": "v9.9.9",
+            "html_url": "https://github.com/mmadej20/RustyEngine/releases/tag/v9.9.9",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"name": "RustyEngine-2.0.1-win-x64-setup.exe", "browser_download_url": "https://github.com/mmadej20/RustyEngine/releases/download/v9.9.9/RustyEngine-2.0.1-win-x64-setup.exe", "size": 5000000},
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/mmadej20/RustyEngine/releases/download/v9.9.9/SHA256SUMS.txt", "size": 256}
+            ]
+        }"#;
+        let selected = select_release_update(
+            rollback_json,
+            "2.1.0",
+            InstallMode::InstalledPerMachine,
+            false,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(
+            selected.is_none(),
+            "Must reject release whose asset filename does not match tag SemVer"
+        );
+    }
+
+    #[test]
+    fn sha256sums_skips_malformed_lines_instead_of_aborting() {
+        let sums = "malformed-line-without-space\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  RustyEngine-2.1.0-win-x64-setup.exe\n";
+        assert_eq!(
+            parse_sha256sums(sums, "RustyEngine-2.1.0-win-x64-setup.exe").as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+    }
+
+    #[test]
+    fn embedded_release_pubkey_if_present_is_valid_ed25519_key() {
+        if let Some(pk_hex) = embedded_release_pubkey_hex() {
+            let bytes = decode_hex_bytes::<32>(pk_hex)
+                .expect("RUSTY_ENGINE_RELEASE_PUBKEY must be 64 valid hex chars");
+            VerifyingKey::from_bytes(&bytes)
+                .expect("RUSTY_ENGINE_RELEASE_PUBKEY must decode to a valid Ed25519 public key");
+        }
     }
 }
