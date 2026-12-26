@@ -209,14 +209,21 @@ pub fn parse_feature_battery_reply(reply: &[u8]) -> Option<(u8, bool)> {
 }
 
 /// Optional Li-ion voltage discharge curve correction for Incott PixArt firmware.
-/// Fixes the firmware two-step load-compensation jump (57% -> 45%) and ~94% cap.
+/// Smoothly inverts the firmware two-step load-compensation jump (57% -> 45%) and ~94% cap
+/// without creating a cliff for newer firmware that reports intermediate 46%..=56% values.
 pub fn calibrate_incott_li_ion(raw_fw_percent: u8, charging: bool, wired: bool) -> (u8, bool) {
-    if wired && !charging && raw_fw_percent >= 85 {
+    let raw = raw_fw_percent.min(100);
+    if wired && !charging && raw >= 85 {
         return (100, true);
     }
-    // Invert firmware compensation: adc >= 528 subtracted 10, < 528 subtracted 28.
-    let adc = firmware_percent_to_adc(raw_fw_percent);
-    let voltage = (4.2 * f64::from(adc)) / 590.0;
+    // While actively charging, terminal voltage is elevated by the charger rather than sagging
+    // under discharge load, so do not add discharge-sag ADC compensation on top of raw firmware %.
+    if charging {
+        return (raw.min(99), false);
+    }
+    // Smoothly invert firmware compensation: adc >= 528 subtracted 10, < 528 subtracted 28.
+    let adc = firmware_percent_to_adc(raw);
+    let voltage = (4.2 * adc) / 590.0;
 
     const CURVE: [(f64, f64); 14] = [
         (3.20, 0.0),
@@ -253,41 +260,23 @@ pub fn calibrate_incott_li_ion(raw_fw_percent: u8, charging: bool, wired: bool) 
         out
     };
 
-    if charging {
-        (pct.min(99), false)
-    } else {
-        (pct, false)
-    }
+    (pct, false)
 }
 
-fn firmware_percent_to_adc(target: u8) -> u16 {
-    let fw_pct = |adc: i32| -> u8 {
-        if adc >= 590 {
-            100
-        } else if adc < 422 {
-            0
-        } else {
-            ((100 * (adc - 422)) / 168) as u8
-        }
-    };
-    let mut matches = Vec::new();
-    for adc in 400..=620 {
-        let comp = if adc >= 528 { adc - 10 } else { adc - 28 };
-        if fw_pct(comp) == target {
-            matches.push(adc as u16);
-        }
+/// Piecewise-continuous inverse of Incott firmware linear ADC mapping (`422..=590` -> `0..=100%`)
+/// with two-step load compensation (`-28` below ADC 528, `-10` at/above ADC 528).
+/// Linearly bridges the `46..=56` transition band so newer PAW3950 firmware never drops off a cliff.
+fn firmware_percent_to_adc(target: u8) -> f64 {
+    let t = f64::from(target.min(100));
+    if target <= 45 {
+        422.0 + t * 1.68 + 28.0
+    } else if target < 57 {
+        const ADC_AT_45: f64 = 422.0 + 45.0 * 1.68 + 28.0; // 525.60
+        const ADC_AT_57: f64 = 422.0 + 57.0 * 1.68 + 10.0; // 527.76
+        ADC_AT_45 + (ADC_AT_57 - ADC_AT_45) * ((t - 45.0) / 12.0)
+    } else {
+        (422.0 + t * 1.68 + 10.0).min(590.0)
     }
-    if matches.is_empty() {
-        for adc in 400..=620 {
-            if fw_pct(adc) == target {
-                matches.push(adc as u16);
-            }
-        }
-    }
-    matches
-        .get(matches.len() / 2)
-        .copied()
-        .unwrap_or(422 + (u16::from(target) * 168) / 100)
 }
 
 /// Per-session persistent state for Incott mice:

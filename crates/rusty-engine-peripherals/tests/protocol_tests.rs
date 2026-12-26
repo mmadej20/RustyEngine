@@ -79,9 +79,35 @@ fn incott_g23_v2_pro_decodes_device_info_live_battery_and_paw3950_dpi() {
 
 #[test]
 fn incott_li_ion_calibration_smooths_firmware_jump() {
-    let (p57, _) = incott::calibrate_incott_li_ion(57, false, false);
+    // Must be monotonically non-decreasing across the full 0..=100% range (no cliff in 46..=56%).
+    let mut prev = 0u8;
+    for raw in 0..=100u8 {
+        let (pct, is_full) = incott::calibrate_incott_li_ion(raw, false, false);
+        assert!(
+            pct >= prev,
+            "calibration dropped at raw={raw}%: {prev}% -> {pct}%"
+        );
+        assert!(!is_full);
+        prev = pct;
+    }
+
     let (p45, _) = incott::calibrate_incott_li_ion(45, false, false);
-    assert!(p57 >= p45);
+    let (p52, _) = incott::calibrate_incott_li_ion(52, false, false);
+    let (p57, _) = incott::calibrate_incott_li_ion(57, false, false);
+    assert!(p45 <= p52 && p52 <= p57);
+    assert!(
+        p57 - p45 <= 5,
+        "transition across 45..=57% should be smooth: {p45}% -> {p52}% -> {p57}%"
+    );
+
+    // Active charging must not inflate raw % with discharge-sag compensation.
+    assert_eq!(incott::calibrate_incott_li_ion(84, true, true), (84, false));
+    assert_eq!(
+        incott::calibrate_incott_li_ion(100, true, true),
+        (99, false)
+    );
+
+    // Wired + finished charging reports full.
     assert_eq!(
         incott::calibrate_incott_li_ion(90, false, true),
         (100, true)
