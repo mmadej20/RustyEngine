@@ -634,7 +634,36 @@ pub struct AppConfig {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub pill_widget: PillWidgetConfig,
     #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub updater: UpdaterConfig,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub screens: Vec<ScreenConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdaterConfig {
+    #[serde(default = "default_true")]
+    pub auto_check_enabled: bool,
+    #[serde(default)]
+    pub include_prereleases: bool,
+    #[serde(default)]
+    pub skipped_version: Option<String>,
+    #[serde(default)]
+    pub last_etag: Option<String>,
+    #[serde(default)]
+    pub last_checked_utc: Option<String>,
+}
+
+impl Default for UpdaterConfig {
+    fn default() -> Self {
+        Self {
+            auto_check_enabled: true,
+            include_prereleases: false,
+            skipped_version: None,
+            last_etag: None,
+            last_checked_utc: None,
+        }
+    }
 }
 
 impl AppConfig {
@@ -667,6 +696,7 @@ impl Default for AppConfig {
             battery_alert: BatteryAlertConfig::default(),
             peripherals: PeripheralsConfig::default(),
             pill_widget: PillWidgetConfig::default(),
+            updater: UpdaterConfig::default(),
             screens: Vec::new(),
         }
     }

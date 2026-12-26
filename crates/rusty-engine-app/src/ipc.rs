@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use rusty_engine_core::models::{AppConfig, SensorInfo};
 use rusty_engine_core::peripherals::PeripheralState;
+use rusty_engine_core::updater::{InstallMode, UpdateStatus};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +35,11 @@ pub enum IpcCommand {
     TriggerTestAlert,
     ReloadPawnIoDriver,
     GetDiagnosticReport,
+    CheckForUpdates,
+    DownloadAndInstallUpdate,
+    CancelUpdateDownload,
+    SkipUpdateVersion(String),
+    DismissUpdateError,
     RequestQuit,
 }
 
@@ -60,6 +66,10 @@ pub struct EditorSnapshot {
     pub pawnio_bundled: bool,
     pub daemon_quitting: bool,
     pub focus_requested: bool,
+    pub app_version: String,
+    pub install_mode: InstallMode,
+    pub update_status: UpdateStatus,
+    pub release_signing_enforced: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

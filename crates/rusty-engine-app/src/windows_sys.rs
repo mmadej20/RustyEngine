@@ -152,7 +152,7 @@ mod win_impl {
     use std::process::Command;
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HLOCAL,
-        LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0,
+        LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -171,7 +171,8 @@ mod win_impl {
         OpenEventW, OpenProcessToken, ReleaseMutex, SetEvent, WaitForSingleObject,
     };
     use windows::Win32::UI::Shell::{
-        SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
+        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+        ShellExecuteW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, SW_HIDE, SW_SHOWNORMAL,
@@ -258,11 +259,48 @@ mod win_impl {
         exit_event: OwnedHandle,
     }
 
+    fn signal_show_event(show_event_name: &[u16]) {
+        unsafe {
+            if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(show_event_name.as_ptr()))
+            {
+                let _ = AllowSetForegroundWindow(u32::MAX);
+                let _ = SetEvent(ev);
+                let _ = CloseHandle(ev);
+            }
+        }
+    }
+
+    fn signal_exit_event(exit_event_name: &[u16]) {
+        unsafe {
+            if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(exit_event_name.as_ptr()))
+            {
+                let _ = SetEvent(ev);
+                let _ = CloseHandle(ev);
+            }
+        }
+    }
+
     impl SingleInstanceGuard {
         pub fn try_acquire(is_elevated: bool, show_existing: bool) -> Option<Self> {
-            let m_name = to_wide(MUTEX_NAME);
-            let s_name = to_wide(SHOW_EVENT_NAME);
-            let e_name = to_wide(EXIT_EVENT_NAME);
+            Self::try_acquire_named(
+                MUTEX_NAME,
+                SHOW_EVENT_NAME,
+                EXIT_EVENT_NAME,
+                is_elevated,
+                show_existing,
+            )
+        }
+
+        pub(crate) fn try_acquire_named(
+            mutex_name: &str,
+            show_event_name: &str,
+            exit_event_name: &str,
+            is_elevated: bool,
+            show_existing: bool,
+        ) -> Option<Self> {
+            let m_name = to_wide(mutex_name);
+            let s_name = to_wide(show_event_name);
+            let e_name = to_wide(exit_event_name);
             let show_sec = SharedSecurityAttrs::new_show_event_only();
             let show_sa_ptr = show_sec.as_ref().map(SharedSecurityAttrs::as_ptr);
 
@@ -272,13 +310,8 @@ mod win_impl {
                     Ok(h) => OwnedHandle(h),
                     Err(_) if GetLastError() == ERROR_ACCESS_DENIED => {
                         // Existing elevated instance: signal show_event (accessible via minimal SDDL).
-                        if show_existing
-                            && let Ok(ev) =
-                                OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(s_name.as_ptr()))
-                        {
-                            let _ = AllowSetForegroundWindow(u32::MAX);
-                            let _ = SetEvent(ev);
-                            let _ = CloseHandle(ev);
+                        if show_existing {
+                            signal_show_event(&s_name);
                         }
                         return None;
                     }
@@ -286,6 +319,25 @@ mod win_impl {
                 };
 
                 let already_exists = GetLastError() == ERROR_ALREADY_EXISTS;
+
+                if already_exists {
+                    if is_elevated {
+                        signal_exit_event(&e_name);
+                        let w = WaitForSingleObject(mutex.0, 12_000);
+                        if w != WAIT_OBJECT_0 && w != WAIT_ABANDONED {
+                            return None;
+                        }
+                    } else {
+                        // Signal the running instance using OpenEventW(EVENT_MODIFY_STATE) rather than
+                        // CreateEventW, because the restricted AU SDDL on show_event grants only
+                        // SYNCHRONIZE | EVENT_MODIFY_STATE to non-elevated callers.
+                        if show_existing {
+                            signal_show_event(&s_name);
+                        }
+                        return None;
+                    }
+                }
+
                 // Fall back to default SD if caller is Low-IL and cannot assign a Medium mandatory label.
                 let show_event = OwnedHandle(
                     CreateEventW(show_sa_ptr, false, false, PCWSTR(s_name.as_ptr()))
@@ -294,22 +346,6 @@ mod win_impl {
                 );
                 let exit_event =
                     OwnedHandle(CreateEventW(None, false, false, PCWSTR(e_name.as_ptr())).ok()?);
-
-                if already_exists {
-                    if is_elevated {
-                        let _ = SetEvent(exit_event.0);
-                        let w = WaitForSingleObject(mutex.0, 12_000);
-                        if w != WAIT_OBJECT_0 && w != WAIT_ABANDONED {
-                            return None;
-                        }
-                    } else {
-                        if show_existing {
-                            let _ = AllowSetForegroundWindow(u32::MAX);
-                            let _ = SetEvent(show_event.0);
-                        }
-                        return None;
-                    }
-                }
 
                 Some(Self {
                     mutex,
@@ -567,7 +603,7 @@ mod win_impl {
         }
     }
 
-    fn admin_temp_dir() -> Result<PathBuf, String> {
+    pub fn admin_temp_dir() -> Result<PathBuf, String> {
         use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
         let mut buf = [0u16; 260];
         let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
@@ -578,6 +614,180 @@ mod win_impl {
             }
         }
         Err("Unable to resolve admin-only %SystemRoot%\\Temp directory.".to_string())
+    }
+
+    /// Creates a new directory with a protected admin-only DACL (`D:P(A;OICI;GA;;;BA)(A;OICI;GA;;;SY)`),
+    /// stripping inherited `BUILTIN\Users` write/append rights from `%SystemRoot%\Temp`.
+    pub fn create_admin_only_dir(path: &Path) -> Result<(), String> {
+        use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+
+        let sddl = to_wide("D:P(A;OICI;GA;;;BA)(A;OICI;GA;;;SY)");
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut sd,
+                None,
+            )
+            .map_err(|e| format!("Failed creating protected admin DACL: {e}"))?;
+        }
+        struct SdGuard(PSECURITY_DESCRIPTOR);
+        impl Drop for SdGuard {
+            fn drop(&mut self) {
+                if !self.0.0.is_null() {
+                    unsafe {
+                        let _ = LocalFree(HLOCAL(self.0.0));
+                    }
+                }
+            }
+        }
+        let _sd_guard = SdGuard(sd);
+
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: false.into(),
+        };
+        let w_path = to_wide(&path.to_string_lossy());
+        unsafe {
+            CreateDirectoryW(PCWSTR(w_path.as_ptr()), Some(&sa))
+                .map_err(|e| format!("Failed creating protected staging directory: {e}"))
+        }
+    }
+
+    /// Signals a running RustyEngine daemon in the current logon session to exit cleanly
+    /// (used by the elevated `--apply-per-machine-update` helper right after Inno Setup launches).
+    pub fn signal_existing_instance_exit() {
+        let e_name = to_wide(EXIT_EVENT_NAME);
+        unsafe {
+            if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(e_name.as_ptr())) {
+                let _ = SetEvent(ev);
+                let _ = CloseHandle(ev);
+            }
+        }
+    }
+
+    /// Launches an executable elevated via UAC (`ShellExecuteExW("runas")`) and waits for it to exit
+    /// while periodically polling `running` so daemon shutdown is never blocked.
+    /// Initializes STA COM on worker threads as required by `ShellExecuteExW`.
+    /// Returns `Err` immediately if UAC is cancelled or spawning fails, `Ok(Some(code))` when the
+    /// elevated process exits, or `Ok(None)` if `running` became false while waiting.
+    pub fn launch_elevated_and_wait_interruptible(
+        file: &str,
+        params: &str,
+        running: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<u32>, String> {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+        };
+
+        struct ComStaGuard(bool);
+        impl Drop for ComStaGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let com_hr =
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        let _com_guard = ComStaGuard(com_hr.is_ok());
+
+        let verb = to_wide("runas");
+        let w_file = to_wide(file);
+        let w_params = to_wide(params);
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOASYNC | SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(w_file.as_ptr()),
+            lpParameters: PCWSTR(w_params.as_ptr()),
+            nShow: SW_HIDE.0,
+            ..Default::default()
+        };
+        unsafe {
+            ShellExecuteExW(&mut sei)
+                .map_err(|_| "Elevation cancelled or failed to launch updater.".to_string())?;
+            if sei.hProcess.is_invalid() {
+                return Err("Elevated updater process handle was unavailable.".to_string());
+            }
+            let proc = OwnedHandle(sei.hProcess);
+            loop {
+                if !running.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                let wait = WaitForSingleObject(proc.0, 150);
+                if wait == WAIT_OBJECT_0 {
+                    let mut exit_code = u32::MAX;
+                    GetExitCodeProcess(proc.0, &mut exit_code)
+                        .map_err(|e| format!("Failed reading elevated updater exit code: {e}"))?;
+                    return Ok(Some(exit_code));
+                } else if wait != WAIT_TIMEOUT {
+                    return Err("Failed waiting for elevated updater process.".to_string());
+                }
+            }
+        }
+    }
+
+    /// Waits up to `timeout_ms` for process `pid` to terminate (used by portable self-update).
+    pub fn wait_for_pid_exit(pid: u32, timeout_ms: u32) {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        if pid == 0 {
+            return;
+        }
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                let _guard = OwnedHandle(handle);
+                let _ = WaitForSingleObject(handle, timeout_ms);
+            }
+        }
+    }
+
+    /// Reads the Inno Setup `InstallLocation` for RustyEngine from HKLM or HKCU Uninstall registry.
+    pub fn read_inno_install_location(hklm: bool) -> Option<PathBuf> {
+        use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+        let root = if hklm {
+            HKEY_LOCAL_MACHINE
+        } else {
+            HKEY_CURRENT_USER
+        };
+        let subkey = to_wide(
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{8E9D5B42-4A2F-4F87-9D6E-2D57F2A4C901}_is1",
+        );
+        let val_name = to_wide("InstallLocation");
+        let mut hkey = HKEY::default();
+        unsafe {
+            if RegOpenKeyExW(root, PCWSTR(subkey.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+                return None;
+            }
+            let mut kind = windows::Win32::System::Registry::REG_VALUE_TYPE::default();
+            let mut buf = [0u16; 520];
+            let mut byte_len = (buf.len() * 2) as u32;
+            let ok = RegQueryValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut byte_len),
+            )
+            .is_ok();
+            let _ = RegCloseKey(hkey);
+            if ok && kind == REG_SZ && byte_len >= 2 {
+                let wide_len = (byte_len as usize / 2).min(buf.len());
+                let end = buf[..wide_len]
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(wide_len);
+                let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+                if !s.is_empty() {
+                    return Some(PathBuf::from(s));
+                }
+            }
+        }
+        None
     }
 
     /// Returns true if the elevated `RustyEngine` Windows Scheduled Task exists.
@@ -798,6 +1008,24 @@ mod win_impl {
     pub fn set_elevated_startup_enabled(_enabled: bool) -> Result<(), String> {
         Ok(())
     }
+    pub fn admin_temp_dir() -> Result<PathBuf, String> {
+        Ok(std::env::temp_dir())
+    }
+    pub fn create_admin_only_dir(path: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(path).map_err(|e| e.to_string())
+    }
+    pub fn signal_existing_instance_exit() {}
+    pub fn launch_elevated_and_wait_interruptible(
+        _file: &str,
+        _params: &str,
+        _running: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<u32>, String> {
+        Err("Elevated launch is supported on Windows only".to_string())
+    }
+    pub fn wait_for_pid_exit(_pid: u32, _timeout_ms: u32) {}
+    pub fn read_inno_install_location(_hklm: bool) -> Option<PathBuf> {
+        None
+    }
     pub fn run_pawnio_setup() -> PawnIoSetupResult {
         PawnIoSetupResult::NotInstalled
     }
@@ -836,5 +1064,40 @@ mod tests {
         assert!(!is_exe_in_protected_install_dir(Path::new(
             r"C:\Users\Alice\Downloads\RustyEngine\RustyEngine.exe"
         )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn single_instance_second_non_elevated_launch_signals_show_event() {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let m_name = format!("Local\\RustyEngineTest_{id}");
+        let s_name = format!("Local\\RustyEngineTest_{id}.Show");
+        let e_name = format!("Local\\RustyEngineTest_{id}.Exit");
+
+        let primary =
+            SingleInstanceGuard::try_acquire_named(&m_name, &s_name, &e_name, false, true)
+                .expect("primary instance acquires mutex");
+        assert!(!primary.poll_show_requested());
+
+        // Second non-elevated launch with show_existing=false must not set show_event.
+        assert!(
+            SingleInstanceGuard::try_acquire_named(&m_name, &s_name, &e_name, false, false)
+                .is_none()
+        );
+        assert!(!primary.poll_show_requested());
+
+        // Second non-elevated launch with show_existing=true must signal show_event despite restricted AU SDDL.
+        assert!(
+            SingleInstanceGuard::try_acquire_named(&m_name, &s_name, &e_name, false, true)
+                .is_none()
+        );
+        assert!(
+            primary.poll_show_requested(),
+            "primary instance should receive show signal from second non-elevated launch"
+        );
+        assert!(
+            !primary.poll_show_requested(),
+            "auto-reset show_event should clear after being polled"
+        );
     }
 }

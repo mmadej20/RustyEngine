@@ -15,4 +15,6 @@ rusty-engine-core = { path = "../rusty-engine-core" }
 rusty-engine-peripherals = { path = "../rusty-engine-peripherals" }
 rusty-engine-telemetry = { path = "../rusty-engine-telemetry" }
 chrono.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true
 serde_json.workspace = true

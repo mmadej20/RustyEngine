@@ -1,8 +1,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ed25519_dalek::{Signer, SigningKey};
+use rand_core::{OsRng, RngCore};
 use rusty_engine_core::config::ConfigPresets;
 use rusty_engine_core::models::PeripheralsConfig;
+use rusty_engine_core::updater::{decode_hex_bytes, encode_hex_lower, verify_ed25519_signature};
 use rusty_engine_peripherals::PeripheralManager;
 use rusty_engine_telemetry::TelemetryService;
 
@@ -10,16 +13,31 @@ fn print_help() {
     println!("RustyEngine Probe CLI v{}", env!("CARGO_PKG_VERSION"));
     println!("Usage:");
     println!(
-        "  rusty-engine-probe --list       List detected wireless peripherals (HID / BT / Controllers)"
-    );
-    println!("  rusty-engine-probe --watch      Continuously watch peripheral battery & live DPI");
-    println!(
-        "  rusty-engine-probe --dump       Print anonymized HID & peripheral diagnostic report"
+        "  rusty-engine-probe --list             List detected wireless peripherals (HID / BT / Controllers)"
     );
     println!(
-        "  rusty-engine-probe --sensors    Print live PC telemetry (Ryzen/Intel, NVIDIA NVML, RAM, Net)"
+        "  rusty-engine-probe --watch            Continuously watch peripheral battery & live DPI"
     );
-    println!("  rusty-engine-probe --json       Output current peripherals snapshot as JSON");
+    println!(
+        "  rusty-engine-probe --dump             Print anonymized HID & peripheral diagnostic report"
+    );
+    println!(
+        "  rusty-engine-probe --sensors          Print live PC telemetry (Ryzen/Intel, NVIDIA NVML, RAM, Net)"
+    );
+    println!("  rusty-engine-probe --json             Output current peripherals snapshot as JSON");
+    println!(
+        "  rusty-engine-probe --keygen-release   Generate an Ed25519 keypair for release signing"
+    );
+    println!(
+        "  rusty-engine-probe --sign-file <in> --out <sig>   Sign a file using RUSTY_ENGINE_SIGNING_KEY env var"
+    );
+    println!(
+        "  rusty-engine-probe --verify-sig <in> --sig <sig> --pubkey <hex>   Verify an Ed25519 file signature"
+    );
+}
+
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
 fn main() {
@@ -27,6 +45,81 @@ fn main() {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print_help();
         return;
+    }
+
+    if args.iter().any(|a| a == "--keygen-release") {
+        let mut secret = [0u8; 32];
+        OsRng.fill_bytes(&mut secret);
+        let signing_key = SigningKey::from_bytes(&secret);
+        let pub_hex = encode_hex_lower(signing_key.verifying_key().as_bytes());
+        let sec_hex = encode_hex_lower(&secret);
+        println!("=== RustyEngine Ed25519 Release Signing Keypair ===");
+        println!("GitHub Actions Variable (RELEASE_SIGNING_PUBLIC_KEY):  {pub_hex}");
+        println!("GitHub Actions Secret   (RELEASE_SIGNING_PRIVATE_KEY): {sec_hex}");
+        println!("Keep the private key strictly in GitHub Secrets and never commit it to git.");
+        return;
+    }
+
+    if let Some(in_path) = arg_value(&args, "--sign-file") {
+        let out_path = arg_value(&args, "--out").unwrap_or_else(|| format!("{in_path}.sig"));
+        let Ok(key_hex) = std::env::var("RUSTY_ENGINE_SIGNING_KEY") else {
+            eprintln!("Error: RUSTY_ENGINE_SIGNING_KEY environment variable is not set.");
+            std::process::exit(1);
+        };
+        let secret = match decode_hex_bytes::<32>(&key_hex) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("Error: invalid RUSTY_ENGINE_SIGNING_KEY: {e}");
+                std::process::exit(1);
+            }
+        };
+        let data = match std::fs::read(&in_path) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("Error reading '{in_path}': {e}");
+                std::process::exit(1);
+            }
+        };
+        let signing_key = SigningKey::from_bytes(&secret);
+        let sig_hex = encode_hex_lower(&signing_key.sign(&data).to_bytes());
+        if let Err(e) = std::fs::write(&out_path, format!("{sig_hex}\n")) {
+            eprintln!("Error writing '{out_path}': {e}");
+            std::process::exit(1);
+        }
+        println!("Signed '{in_path}' -> '{out_path}'");
+        return;
+    }
+
+    if let Some(in_path) = arg_value(&args, "--verify-sig") {
+        let sig_path = arg_value(&args, "--sig").unwrap_or_else(|| format!("{in_path}.sig"));
+        let Some(pubkey_hex) = arg_value(&args, "--pubkey") else {
+            eprintln!("Error: --pubkey <64-hex-chars> is required.");
+            std::process::exit(1);
+        };
+        let data = match std::fs::read(&in_path) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("Error reading '{in_path}': {e}");
+                std::process::exit(1);
+            }
+        };
+        let sig_hex = match std::fs::read_to_string(&sig_path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("Error reading '{sig_path}': {e}");
+                std::process::exit(1);
+            }
+        };
+        match verify_ed25519_signature(&data, &sig_hex, &pubkey_hex) {
+            Ok(()) => {
+                println!("Signature OK: '{in_path}'");
+                return;
+            }
+            Err(e) => {
+                eprintln!("Signature verification FAILED: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     let manager = PeripheralManager::new(None);

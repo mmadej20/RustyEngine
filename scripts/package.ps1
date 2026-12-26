@@ -23,6 +23,19 @@ if (-not $Version) {
 }
 $cleanVer = $Version.TrimStart('v')
 
+# On release tag builds (vX.Y.Z), enforce exact parity with Cargo.toml so the updater never loops!
+if ($Version -match '^v\d+\.\d+\.\d+') {
+    $cargoToml = Get-Content (Join-Path $root 'Cargo.toml') -Raw
+    if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+        $cargoVer = $Matches[1]
+        if ($cargoVer -ne $cleanVer) {
+            throw "Release tag version ($cleanVer) does not match Cargo.toml workspace version ($cargoVer)."
+        }
+    } else {
+        throw "Could not find workspace version in Cargo.toml."
+    }
+}
+
 $pawnIoVersion = '2.2.0'
 $pawnIoSha256 = '1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032'
 $pawnIoModulesVersion = '0.2.12'
@@ -85,8 +98,8 @@ pawnio\AMDFamily17.bin is the official signed module from PawnIO.Modules $pawnIo
 The driver is optional: it is needed only for AMD Ryzen CPU temperature and package power sensors.
 "@ | Out-File (Join-Path $stage 'PawnIO-NOTICE.txt') -Encoding ascii
 
-# 1. Portable ZIP
-$portableZip = Join-Path $dist "RustyEngine-$Version-win-x64-portable.zip"
+# 1. Portable ZIP (consistent clean version naming matching the .exe installer)
+$portableZip = Join-Path $dist "RustyEngine-$cleanVer-win-x64-portable.zip"
 if (Test-Path $portableZip) { Remove-Item $portableZip -Force }
 Compress-Archive "$stage/*" $portableZip
 
@@ -107,9 +120,11 @@ if (-not $SkipInstaller) {
     }
 }
 
-# 3. SHA256SUMS.txt
-Get-ChildItem $dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object {
+# 3. SHA256SUMS.txt (UTF-8 without BOM; Ed25519 signing runs separately in the isolated release job)
+$sumsPath = Join-Path $dist 'SHA256SUMS.txt'
+$sumLines = @(Get-ChildItem $dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' -and $_.Name -ne 'SHA256SUMS.txt.sig' } | Sort-Object Name | ForEach-Object {
     "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
-} | Out-File (Join-Path $dist 'SHA256SUMS.txt') -Encoding ascii
+})
+[System.IO.File]::WriteAllLines($sumsPath, $sumLines, [System.Text.UTF8Encoding]::new($false))
 
 Get-ChildItem $dist | Select-Object Name, Length

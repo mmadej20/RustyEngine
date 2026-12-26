@@ -89,3 +89,22 @@ Wireless gaming mice frequently stop answering queries or report `0%` once they 
 ### Config Migration (v2 → v3)
 
 On first launch, if `%AppData%\RustyEngine\config.json` does not exist but `%AppData%\SteelSeriesEngine.ResourceMonitor\config.json` does, `ConfigService` copies and upgrades the legacy configuration to schema v3 automatically while preserving all user OLED screens, slots, language preference, and refresh settings.
+
+## In-App Updater & Ed25519 Release Verification
+
+RustyEngine includes a zero-idle-RAM in-app updater powered by **GitHub Releases** and native **Windows WinHTTP** (Schannel TLS 1.2/1.3, automatic system proxy):
+
+- **Strict URL Allowlist**: Every request and HTTP 3xx redirect hop is validated manually (`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`) against `https://` + `api.github.com`, `github.com`, `objects.githubusercontent.com`, and `release-assets.githubusercontent.com`.
+- **Integrity, Authenticity & Anti-Rollback (Fail-Closed)**:
+  - Every release asset filename is strictly bound to the checked SemVer version (`RustyEngine-{ver}-win-x64-setup.exe` / `-portable.zip`) so a newer tag cannot replay an older signed binary.
+  - `SHA256SUMS.txt` verification is mandatory before launching any installer or extracting a portable archive.
+  - When `RUSTY_ENGINE_RELEASE_PUBKEY` (64 hex chars) is embedded at build time (via GitHub Actions repository variable `RELEASE_SIGNING_PUBLIC_KEY`), strict Ed25519 verification (`verify_strict`) of `SHA256SUMS.txt.sig` is mandatory.
+- **Privilege-Safe Upgrade Modes**:
+  - **Installed (Inno Setup 6)**: Detects per-machine (`HKLM`) vs per-user (`HKCU`) installs. When running non-elevated under Program Files, elevates our own protected `RustyEngine.exe --apply-per-machine-update` so downloading, verification, and staging happen strictly above the UAC boundary inside an admin-only DACL `%SystemRoot%\Temp` directory (`D:P(A;OICI;GA;;;BA)(A;OICI;GA;;;SY)`). Runs `/VERYSILENT /RELAUNCHAFTERUPDATE` (or `/RELAUNCHELEVATED` when already elevated), waits gracefully for `Local\RustyEngine`, preserves tasks/config, and relaunches minimized.
+  - **Portable ZIP**: Extracts only allowlisted release files with Zip-Slip, Windows reserved-name, symlink, entry-count, and size guards, launches the staged `RustyEngine.exe --apply-portable-update`, swaps allowlisted files via same-volume `.new`/`.old` atomic rename with rollback protection (relaunching the previous binary on failure), and cleans up the staging directory on relaunch.
+- **Enabling Ed25519 Signing on GitHub Actions**:
+  1. Run `rusty-engine-probe --keygen-release` locally on a trusted machine.
+  2. Save the private key as GitHub Actions Secret `RELEASE_SIGNING_PRIVATE_KEY`.
+  3. Save the public key as GitHub Actions Variable `RELEASE_SIGNING_PUBLIC_KEY`.
+  4. Future `v*` release tags embed the public key into `RustyEngine.exe` and sign `SHA256SUMS.txt` inside the isolated tag-only `release` job (never exposing the private key to build steps or pull requests).
+

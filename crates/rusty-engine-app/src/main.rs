@@ -4,12 +4,14 @@ mod gui;
 mod ipc;
 mod pill_renderer;
 mod pill_window;
+mod updater;
 mod windows_sys;
 
+use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Duration as ChronoDuration, Utc};
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -18,6 +20,9 @@ use rusty_engine_core::gamesense::{GameSenseClient, GameSenseClientApi, GameSens
 use rusty_engine_core::localization::Localizer;
 use rusty_engine_core::peripherals::PeripheralState;
 use rusty_engine_core::scheduler::{RenderedFrame, ScreenSchedulerService};
+use rusty_engine_core::updater::{
+    InstallMode, UpdateStatus, embedded_release_pubkey_hex, should_auto_check,
+};
 use rusty_engine_peripherals::PeripheralManager;
 use rusty_engine_telemetry::TelemetryService;
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -27,29 +32,8 @@ use crate::pill_window::{PillCommand, spawn_pill_thread};
 use crate::windows_sys::SingleInstanceGuard;
 
 fn create_fallback_tray_icon() -> Icon {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = (y * size + x) * 4;
-            let border = x < 2 || x >= size - 2 || y < 4 || y >= size - 4;
-            let bar = ((17..24).contains(&y) && (6..10).contains(&x))
-                || ((12..24).contains(&y) && (12..16).contains(&x))
-                || ((15..24).contains(&y) && (18..22).contains(&x))
-                || ((9..24).contains(&y) && (24..27).contains(&x));
-            let px = if border {
-                [255, 90, 31, 255]
-            } else if bar {
-                [255, 255, 255, 255]
-            } else if y >= 4 && y < size - 4 {
-                [18, 22, 30, 255]
-            } else {
-                [0, 0, 0, 0]
-            };
-            rgba[idx..idx + 4].copy_from_slice(&px);
-        }
-    }
-    Icon::from_rgba(rgba, size as u32, size as u32).expect("valid fallback tray icon")
+    let (rgba, width, height) = gui::create_app_icon_rgba();
+    Icon::from_rgba(rgba, width, height).expect("valid fallback tray icon")
 }
 
 fn parse_arg_value(args: &[String], flag: &str) -> Option<String> {
@@ -60,6 +44,52 @@ fn parse_arg_value(args: &[String], flag: &str) -> Option<String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    if args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("--apply-per-machine-update"))
+    {
+        let include_pre = args
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("--include-prereleases"));
+        match updater::run_elevated_per_machine_update(include_pre) {
+            Ok(updater::ElevatedUpdateOutcome::LaunchedInstaller) => return,
+            Ok(updater::ElevatedUpdateOutcome::UpToDate) => {
+                std::process::exit(updater::ELEVATED_UPDATE_UP_TO_DATE_EXIT_CODE);
+            }
+            Err(err) => {
+                eprintln!("RustyEngine elevated update failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("--apply-portable-update"))
+    {
+        let wait_pid = parse_arg_value(&args, "--wait-pid")
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let target_dir = parse_arg_value(&args, "--target-dir").map(PathBuf::from);
+        let source_dir = parse_arg_value(&args, "--source-dir").map(PathBuf::from);
+        let staging_dir = parse_arg_value(&args, "--staging-dir").map(PathBuf::from);
+        match (target_dir, source_dir) {
+            (Some(target), Some(source)) => {
+                if let Err(err) = updater::apply_portable_update_and_relaunch(
+                    wait_pid,
+                    &target,
+                    &source,
+                    staging_dir.as_deref(),
+                ) {
+                    eprintln!("RustyEngine portable update failed: {err}");
+                    std::process::exit(1);
+                }
+            }
+            _ => std::process::exit(1),
+        }
+        return;
+    }
 
     if args
         .iter()
@@ -100,11 +130,18 @@ fn main() {
     }
 
     let start_minimized_arg = args.iter().any(|a| a.eq_ignore_ascii_case("--minimized"));
+    let cleanup_update_dir = parse_arg_value(&args, "--cleanup-update-dir").map(PathBuf::from);
     let is_elevated = windows_sys::is_running_as_administrator();
 
     let Some(guard) = SingleInstanceGuard::try_acquire(is_elevated, !start_minimized_arg) else {
         return;
     };
+
+    // Clean up any post-update staging directory (strictly validated) and stale >24h update dirs.
+    updater::cleanup_stale_update_dirs(cleanup_update_dir.as_deref());
+
+    let install_mode = updater::detect_install_mode();
+    let release_signing_enforced = embedded_release_pubkey_hex().is_some();
 
     let config_service = Arc::new(ConfigService::new(None));
     let mut initial_config = config_service.load();
@@ -130,6 +167,12 @@ fn main() {
     let open_editor_requested = Arc::new(AtomicBool::new(!start_minimized));
     let editor_focus_requested = Arc::new(AtomicBool::new(false));
     let pawnio_bundled = windows_sys::is_pawnio_bundled();
+    let update_status: Arc<Mutex<UpdateStatus>> = Arc::new(Mutex::new(UpdateStatus::Idle));
+    let update_cancel = Arc::new(AtomicBool::new(false));
+    let update_busy = Arc::new(AtomicBool::new(false));
+    let updater_worker: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
+        Arc::new(Mutex::new(None));
+    let auto_check_backoff_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
 
     // 1. Background Peripheral Worker Thread (HID 2.4 GHz + Bluetooth + Controllers + Sleep Cache)
     let periph_handle = {
@@ -295,7 +338,353 @@ fn main() {
         pill_callback,
     );
 
-    // 5. Loopback IPC Server for the short-lived `--editor` child process
+    // 5. One-shot updater task launchers (0 persistent threads, 0 B idle RAM)
+    struct BusyGuard(Arc<AtomicBool>);
+    impl BusyGuard {
+        fn release(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    impl Drop for BusyGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    let spawn_update_check = {
+        let cfg = Arc::clone(&config);
+        let rev = Arc::clone(&config_rev);
+        let status = Arc::clone(&update_status);
+        let cancel = Arc::clone(&update_cancel);
+        let busy = Arc::clone(&update_busy);
+        let worker = Arc::clone(&updater_worker);
+        let backoff = Arc::clone(&auto_check_backoff_until);
+        let queue_save = Arc::clone(&request_config_save);
+        Arc::new(move |manual: bool| {
+            if busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let mut busy_guard = BusyGuard(Arc::clone(&busy));
+            cancel.store(false, Ordering::Relaxed);
+            if manual && let Ok(mut b) = backoff.lock() {
+                *b = None;
+            }
+            let prev_available = {
+                let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+                let prev = st.available_release().cloned();
+                if manual || prev.is_none() {
+                    *st = UpdateStatus::Checking;
+                }
+                prev
+            };
+            let (include_pre, etag, skipped) = {
+                let g = cfg.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    g.updater.include_prereleases,
+                    if manual {
+                        None
+                    } else {
+                        g.updater.last_etag.clone()
+                    },
+                    g.updater.skipped_version.clone(),
+                )
+            };
+            let cfg_c = Arc::clone(&cfg);
+            let rev_c = Arc::clone(&rev);
+            let status_c = Arc::clone(&status);
+            let cancel_c = Arc::clone(&cancel);
+            let backoff_c = Arc::clone(&backoff);
+            let save_c = Arc::clone(&queue_save);
+            let mut worker_slot = worker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev_handle) = worker_slot.take() {
+                let _ = prev_handle.join();
+            }
+            match std::thread::Builder::new()
+                .name("rusty-update-check".to_string())
+                .spawn(move || {
+                    let res = updater::check_for_updates(
+                        install_mode,
+                        include_pre,
+                        etag.as_deref(),
+                        skipped.as_deref(),
+                        manual,
+                        &cancel_c,
+                    );
+                    let now_iso = Utc::now().to_rfc3339();
+                    match res {
+                        Ok(updater::CheckOutcome::NotModified) => {
+                            if let Ok(mut b) = backoff_c.lock() {
+                                *b = None;
+                            }
+                            if let Ok(mut c) = cfg_c.lock() {
+                                c.updater.last_checked_utc = Some(now_iso);
+                                rev_c.fetch_add(1, Ordering::AcqRel);
+                            }
+                            save_c();
+                            if let Ok(mut st) = status_c.lock() {
+                                *st = match prev_available {
+                                    Some(rel) if !manual => UpdateStatus::Available(Box::new(rel)),
+                                    _ => UpdateStatus::UpToDate,
+                                };
+                                busy_guard.release();
+                            }
+                        }
+                        Ok(updater::CheckOutcome::UpToDate { etag }) => {
+                            if let Ok(mut b) = backoff_c.lock() {
+                                *b = None;
+                            }
+                            if let Ok(mut c) = cfg_c.lock() {
+                                c.updater.last_checked_utc = Some(now_iso);
+                                // M1: only store ETag if prerelease channel hasn't toggled mid-flight.
+                                if etag.is_some() && c.updater.include_prereleases == include_pre {
+                                    c.updater.last_etag = etag;
+                                }
+                                rev_c.fetch_add(1, Ordering::AcqRel);
+                            }
+                            save_c();
+                            if let Ok(mut st) = status_c.lock() {
+                                *st = UpdateStatus::UpToDate;
+                                busy_guard.release();
+                            }
+                        }
+                        Ok(updater::CheckOutcome::Available { release }) => {
+                            if let Ok(mut b) = backoff_c.lock() {
+                                *b = None;
+                            }
+                            if let Ok(mut c) = cfg_c.lock() {
+                                c.updater.last_checked_utc = Some(now_iso);
+                                // M1: clear ETag when an update is available so restarts never
+                                // receive a 304 Not Modified that hides the pending update.
+                                c.updater.last_etag = None;
+                                rev_c.fetch_add(1, Ordering::AcqRel);
+                            }
+                            save_c();
+                            if let Ok(mut st) = status_c.lock() {
+                                *st = UpdateStatus::Available(release);
+                                busy_guard.release();
+                            }
+                        }
+                        Err(err) => {
+                            if !manual && let Ok(mut b) = backoff_c.lock() {
+                                *b = Some(Instant::now() + Duration::from_secs(3600));
+                            }
+                            if let Ok(mut st) = status_c.lock() {
+                                *st = if manual {
+                                    UpdateStatus::Error(err)
+                                } else if let Some(rel) = prev_available {
+                                    UpdateStatus::Available(Box::new(rel))
+                                } else {
+                                    UpdateStatus::Idle
+                                };
+                                busy_guard.release();
+                            }
+                        }
+                    }
+                }) {
+                Ok(handle) => {
+                    *worker_slot = Some(handle);
+                }
+                Err(err) => {
+                    if let Ok(mut st) = status.lock() {
+                        *st = UpdateStatus::Error(format!("Failed to start update check: {err}"));
+                    }
+                }
+            }
+        })
+    };
+
+    let spawn_update_download = {
+        let cfg = Arc::clone(&config);
+        let status = Arc::clone(&update_status);
+        let cancel = Arc::clone(&update_cancel);
+        let busy = Arc::clone(&update_busy);
+        let worker = Arc::clone(&updater_worker);
+        let run = Arc::clone(&running);
+        Arc::new(move || {
+            let release = {
+                let st = status.lock().unwrap_or_else(|e| e.into_inner());
+                st.available_release().cloned()
+            };
+            let Some(release) = release else {
+                return;
+            };
+            if busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let mut busy_guard = BusyGuard(Arc::clone(&busy));
+            cancel.store(false, Ordering::Relaxed);
+            let include_pre = cfg
+                .lock()
+                .map(|g| g.updater.include_prereleases)
+                .unwrap_or(false);
+            let status_c = Arc::clone(&status);
+            let cancel_c = Arc::clone(&cancel);
+            let run_c = Arc::clone(&run);
+            let mut worker_slot = worker.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev_handle) = worker_slot.take() {
+                let _ = prev_handle.join();
+            }
+
+            // C1 security boundary: non-elevated Per-Machine installs NEVER stage an installer
+            // under user-writable %LOCALAPPDATA% before UAC; elevate our own protected Program Files
+            // binary (`--apply-per-machine-update`) instead!
+            if install_mode == InstallMode::InstalledPerMachine && !is_elevated {
+                if let Ok(mut st) = status.lock() {
+                    *st = UpdateStatus::LaunchingInstaller {
+                        version: release.version.clone(),
+                    };
+                }
+                match std::thread::Builder::new()
+                    .name("rusty-update-elevated".to_string())
+                    .spawn(move || {
+                        match updater::launch_elevated_per_machine_self_update(include_pre, &run_c)
+                        {
+                            Ok(Some(0)) | Ok(None) => {
+                                run_c.store(false, Ordering::Relaxed);
+                                busy_guard.release();
+                            }
+                            Ok(Some(code))
+                                if code == updater::ELEVATED_UPDATE_UP_TO_DATE_EXIT_CODE as u32 =>
+                            {
+                                if let Ok(mut st) = status_c.lock() {
+                                    *st = UpdateStatus::UpToDate;
+                                    busy_guard.release();
+                                }
+                            }
+                            Ok(Some(code)) => {
+                                if let Ok(mut st) = status_c.lock() {
+                                    *st = UpdateStatus::Error(format!(
+                                        "Elevated updater failed (exit code {code})."
+                                    ));
+                                    busy_guard.release();
+                                }
+                            }
+                            Err(err) => {
+                                if let Ok(mut st) = status_c.lock() {
+                                    *st = UpdateStatus::Error(err);
+                                    busy_guard.release();
+                                }
+                            }
+                        }
+                    }) {
+                    Ok(handle) => {
+                        *worker_slot = Some(handle);
+                    }
+                    Err(err) => {
+                        if let Ok(mut st) = status.lock() {
+                            *st = UpdateStatus::Error(format!(
+                                "Failed to start elevated updater: {err}"
+                            ));
+                        }
+                    }
+                }
+                return;
+            }
+
+            if let Ok(mut st) = status.lock() {
+                *st = UpdateStatus::Downloading {
+                    version: release.version.clone(),
+                    downloaded_bytes: 0,
+                    total_bytes: release.asset_size,
+                };
+            }
+            match std::thread::Builder::new()
+                .name("rusty-update-download".to_string())
+                .spawn(move || {
+                    let ver_prog = release.version.clone();
+                    let ver_vfy = release.version.clone();
+                    let mut last_update: Option<Instant> = None;
+                    let payload = updater::download_and_verify_update(
+                        &release,
+                        install_mode,
+                        &cancel_c,
+                        |downloaded, total| {
+                            let now = Instant::now();
+                            if downloaded == total
+                                || last_update.is_none_or(|prev| {
+                                    now.duration_since(prev) >= Duration::from_millis(120)
+                                })
+                            {
+                                last_update = Some(now);
+                                if let Ok(mut st) = status_c.lock() {
+                                    *st = UpdateStatus::Downloading {
+                                        version: ver_prog.clone(),
+                                        downloaded_bytes: downloaded,
+                                        total_bytes: total,
+                                    };
+                                }
+                            }
+                        },
+                        || {
+                            if let Ok(mut st) = status_c.lock() {
+                                *st = UpdateStatus::Verifying {
+                                    version: ver_vfy.clone(),
+                                };
+                            }
+                        },
+                    );
+                    match payload {
+                        Ok(payload) => {
+                            if cancel_c.load(Ordering::Relaxed) {
+                                let _ = std::fs::remove_dir_all(&payload.staging_dir);
+                                if let Ok(mut st) = status_c.lock() {
+                                    *st = UpdateStatus::Available(Box::new(release));
+                                    busy_guard.release();
+                                }
+                                return;
+                            }
+                            if let Ok(mut st) = status_c.lock() {
+                                *st = UpdateStatus::LaunchingInstaller {
+                                    version: payload.version.clone(),
+                                };
+                            }
+                            match updater::launch_verified_update(&payload, is_elevated) {
+                                Ok(()) => {
+                                    // Installer / portable updater is running and waiting for us to exit cleanly.
+                                    run_c.store(false, Ordering::Relaxed);
+                                    busy_guard.release();
+                                }
+                                Err(err) => {
+                                    let _ = std::fs::remove_dir_all(&payload.staging_dir);
+                                    if let Ok(mut st) = status_c.lock() {
+                                        *st = UpdateStatus::Error(err);
+                                        busy_guard.release();
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if let Ok(mut st) = status_c.lock() {
+                                if cancel_c.load(Ordering::Relaxed) {
+                                    *st = UpdateStatus::Available(Box::new(release));
+                                } else {
+                                    *st = UpdateStatus::Error(err);
+                                }
+                                busy_guard.release();
+                            }
+                        }
+                    }
+                }) {
+                Ok(handle) => {
+                    *worker_slot = Some(handle);
+                }
+                Err(err) => {
+                    if let Ok(mut st) = status.lock() {
+                        *st =
+                            UpdateStatus::Error(format!("Failed to start update download: {err}"));
+                    }
+                }
+            }
+        })
+    };
+
+    // 6. Loopback IPC Server for the short-lived `--editor` child process
     let ipc_server = {
         let cfg = Arc::clone(&config);
         let rev = Arc::clone(&config_rev);
@@ -307,6 +696,10 @@ fn main() {
         let dirty = Arc::clone(&pill_dirty);
         let run = Arc::clone(&running);
         let focus_flag = Arc::clone(&editor_focus_requested);
+        let upd_status = Arc::clone(&update_status);
+        let upd_cancel = Arc::clone(&update_cancel);
+        let trigger_check = Arc::clone(&spawn_update_check);
+        let trigger_download = Arc::clone(&spawn_update_download);
         IpcServerHandle::spawn(Arc::clone(&running), move |cmd| match cmd {
             IpcCommand::GetState => {
                 let (c, cur_rev) = {
@@ -364,6 +757,8 @@ fn main() {
                         Vec::new(),
                     )
                 };
+                let cur_update_status =
+                    upd_status.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
                 IpcResponse::State(Box::new(EditorSnapshot {
                     config: c,
@@ -387,6 +782,10 @@ fn main() {
                     pawnio_bundled,
                     daemon_quitting: !run.load(Ordering::Relaxed),
                     focus_requested: focus_flag.swap(false, Ordering::Relaxed),
+                    app_version: updater::APP_VERSION.to_string(),
+                    install_mode,
+                    update_status: cur_update_status,
+                    release_signing_enforced,
                 }))
             }
             IpcCommand::SaveConfig {
@@ -406,6 +805,15 @@ fn main() {
                         incoming.pill_widget.pos_x = None;
                         incoming.pill_widget.pos_y = None;
                     }
+                    // Preserve daemon-owned updater cache fields (clear ETag if prerelease channel changed).
+                    if incoming.updater.include_prereleases != guard.updater.include_prereleases {
+                        incoming.updater.last_etag = None;
+                    } else {
+                        incoming.updater.last_etag = guard.updater.last_etag.clone();
+                    }
+                    incoming.updater.last_checked_utc = guard.updater.last_checked_utc.clone();
+                    incoming.updater.skipped_version = guard.updater.skipped_version.clone();
+
                     *guard = incoming.clone();
                     rev.fetch_add(1, Ordering::AcqRel) + 1
                 };
@@ -443,6 +851,42 @@ fn main() {
             IpcCommand::GetDiagnosticReport => {
                 IpcResponse::DiagnosticReport(mgr.generate_diagnostic_report())
             }
+            IpcCommand::CheckForUpdates => {
+                trigger_check(true);
+                IpcResponse::Ok
+            }
+            IpcCommand::DownloadAndInstallUpdate => {
+                trigger_download();
+                IpcResponse::Ok
+            }
+            IpcCommand::CancelUpdateDownload => {
+                upd_cancel.store(true, Ordering::Relaxed);
+                IpcResponse::Ok
+            }
+            IpcCommand::SkipUpdateVersion(ver) => {
+                {
+                    let mut guard = cfg.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.updater.skipped_version = Some(ver.clone());
+                    rev.fetch_add(1, Ordering::AcqRel);
+                }
+                queue_save();
+                if let Ok(mut st) = upd_status.lock()
+                    && st
+                        .available_release()
+                        .is_some_and(|r| r.version == ver || r.tag_name == ver)
+                {
+                    *st = UpdateStatus::Idle;
+                }
+                IpcResponse::Ok
+            }
+            IpcCommand::DismissUpdateError => {
+                if let Ok(mut st) = upd_status.lock()
+                    && matches!(*st, UpdateStatus::Error(_))
+                {
+                    *st = UpdateStatus::Idle;
+                }
+                IpcResponse::Ok
+            }
             IpcCommand::RequestQuit => {
                 run.store(false, Ordering::Relaxed);
                 IpcResponse::Ok
@@ -451,9 +895,10 @@ fn main() {
         .ok()
     };
 
-    // 6. System Tray Menu (native Win32 tray-icon + muda)
+    // 7. System Tray Menu (native Win32 tray-icon + muda)
     let menu = Menu::new();
     let item_open = MenuItem::new(Localizer::format("Tray_Open", &["RustyEngine"]), true, None);
+    let item_update = MenuItem::new(Localizer::get("Tray_CheckUpdates"), true, None);
     let item_pause = MenuItem::new(Localizer::get("Tray_Pause"), true, None);
     let item_next = MenuItem::new(Localizer::get("Tray_Next"), true, None);
     let item_prev = MenuItem::new(Localizer::get("Tray_Previous"), true, None);
@@ -464,6 +909,7 @@ fn main() {
 
     let _ = menu.append_items(&[
         &item_open,
+        &item_update,
         &PredefinedMenuItem::separator(),
         &item_pause,
         &item_next,
@@ -486,6 +932,9 @@ fn main() {
     let mut editor_child: Option<Child> = None;
     let mut last_tray_paused = false;
     let mut last_tray_lang = Localizer::current_language();
+    let mut last_tray_update_ver: Option<String> = None;
+    // Wait 30s after startup before evaluating the 24h background auto-update schedule.
+    let mut next_auto_check = Instant::now() + Duration::from_secs(30);
 
     // Main lightweight non-blocking daemon loop:
     // Tray menus, SingleInstanceGuard events, and Pill callbacks are NEVER starved while the editor is open!
@@ -498,6 +947,24 @@ fn main() {
             open_editor_requested.store(true, Ordering::Relaxed);
         }
 
+        // Periodic background auto-update schedule check (every 60s evaluates 24h interval + error backoff)
+        let now_inst = Instant::now();
+        if now_inst >= next_auto_check {
+            next_auto_check = now_inst + Duration::from_secs(60);
+            let backoff_active = auto_check_backoff_until
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .is_some_and(|until| now_inst < until);
+            let due = !backoff_active && {
+                let g = config.lock().unwrap_or_else(|e| e.into_inner());
+                should_auto_check(&g.updater, Utc::now())
+            };
+            if due && !update_busy.load(Ordering::Acquire) {
+                spawn_update_check(false);
+            }
+        }
+
         // Reap exited editor child process and trim working set
         if let Some(child) = editor_child.as_mut()
             && matches!(child.try_wait(), Ok(Some(_)))
@@ -508,8 +975,16 @@ fn main() {
 
         let is_paused = scheduler.is_paused();
         let cur_lang = Localizer::current_language();
+        let cur_update_ver = update_status
+            .lock()
+            .ok()
+            .and_then(|st| st.available_release().map(|r| r.version.clone()));
         if cur_lang != last_tray_lang {
             item_open.set_text(Localizer::format("Tray_Open", &["RustyEngine"]));
+            item_update.set_text(match &cur_update_ver {
+                Some(v) => Localizer::format("Tray_UpdateAvailable", &[v]),
+                None => Localizer::get("Tray_CheckUpdates"),
+            });
             item_pause.set_text(if is_paused {
                 Localizer::get("Tray_Resume")
             } else {
@@ -523,13 +998,23 @@ fn main() {
             item_exit.set_text(Localizer::get("Tray_Exit"));
             last_tray_lang = cur_lang;
             last_tray_paused = is_paused;
-        } else if is_paused != last_tray_paused {
-            item_pause.set_text(if is_paused {
-                Localizer::get("Tray_Resume")
-            } else {
-                Localizer::get("Tray_Pause")
-            });
-            last_tray_paused = is_paused;
+            last_tray_update_ver = cur_update_ver;
+        } else {
+            if is_paused != last_tray_paused {
+                item_pause.set_text(if is_paused {
+                    Localizer::get("Tray_Resume")
+                } else {
+                    Localizer::get("Tray_Pause")
+                });
+                last_tray_paused = is_paused;
+            }
+            if cur_update_ver != last_tray_update_ver {
+                item_update.set_text(match &cur_update_ver {
+                    Some(v) => Localizer::format("Tray_UpdateAvailable", &[v]),
+                    None => Localizer::get("Tray_CheckUpdates"),
+                });
+                last_tray_update_ver = cur_update_ver;
+            }
         }
 
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
@@ -546,6 +1031,15 @@ fn main() {
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             if ev.id == item_open.id() {
                 open_editor_requested.store(true, Ordering::Relaxed);
+            } else if ev.id == item_update.id() {
+                open_editor_requested.store(true, Ordering::Relaxed);
+                let has_avail = update_status
+                    .lock()
+                    .ok()
+                    .is_some_and(|st| st.available_release().is_some());
+                if !has_avail {
+                    spawn_update_check(true);
+                }
             } else if ev.id == item_pause.id() {
                 scheduler.toggle_pause();
             } else if ev.id == item_next.id() {
@@ -620,12 +1114,20 @@ fn main() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    update_cancel.store(true, Ordering::Relaxed);
     if let Some(mut child) = editor_child {
         let _ = child.kill();
         let _ = child.wait();
     }
     if let Some(server) = ipc_server {
         server.join();
+    }
+    if let Some(handle) = updater_worker
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = handle.join();
     }
     let _ = periph_handle.join();
     let _ = sched_handle.join();
