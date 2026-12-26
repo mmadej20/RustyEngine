@@ -1,4 +1,4 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use rusty_engine_core::peripherals::{
@@ -279,10 +279,30 @@ fn firmware_percent_to_adc(target: u8) -> f64 {
     }
 }
 
+/// How long a silent Incott 8K dongle stays `Online` after the last pushed `0x09` status frame
+/// before transitioning to `DeviceStatus::Asleep` (the mouse only pushes periodically, not every 2s).
+pub const INCOTT_ONLINE_GRACE: Duration = Duration::from_secs(90);
+/// Longer grace window when the last live frame reported active charging (mouse usually sits still
+/// while charging from a wall adapter or USB hub).
+pub const INCOTT_CHARGING_GRACE: Duration = Duration::from_secs(180);
+
+#[derive(Debug, Clone)]
+struct IncottLastLive {
+    received_at: Instant,
+    model_name: &'static str,
+    connection: ConnectionKind,
+    wired: bool,
+    raw_percent: u8,
+    charging: bool,
+    dpi: Option<MouseDpiState>,
+}
+
 /// Per-session persistent state for Incott mice:
 /// - Keeps open `0xFF05` HID handles across polling intervals so Windows `hidclass.sys` queues
 ///   100% of passive Input Report `0x09` packets (8K battery & live DPI changes) between polls.
 /// - Caches one-shot `0x09 0x8F` device info per path (avoiding repeated control transfers on 8K dongles).
+/// - Retains the last live battery/charging/DPI reading during silent intervals between passive pushes
+///   so `Charging` / `Online` does not drop to `Asleep` (`is_charging=false`) 2 seconds after each frame.
 /// - Tracks status layout and last DPI independently per device ID.
 #[derive(Default)]
 pub struct IncottSessionState {
@@ -290,6 +310,53 @@ pub struct IncottSessionState {
     device_info: std::collections::HashMap<String, IncottDeviceInfo>,
     settled_layouts: std::collections::HashMap<String, IncottStatusLayout>,
     last_dpi: std::collections::HashMap<String, u32>,
+    last_live: std::collections::HashMap<String, IncottLastLive>,
+}
+
+fn build_live_incott_state(
+    stable_id: String,
+    live: &IncottLastLive,
+    dpi: Option<MouseDpiState>,
+    use_li_ion_curve: bool,
+) -> PeripheralState {
+    let (eff_pct, is_full) = if use_li_ion_curve {
+        calibrate_incott_li_ion(live.raw_percent, live.charging, live.wired)
+    } else {
+        (
+            live.raw_percent,
+            live.wired && !live.charging && live.raw_percent >= 95,
+        )
+    };
+    let status = if live.charging {
+        DeviceStatus::Charging
+    } else if is_full {
+        DeviceStatus::Full
+    } else {
+        DeviceStatus::Online
+    };
+
+    PeripheralState {
+        id: stable_id,
+        default_name: live.model_name.to_string(),
+        driver_id: "incott".to_string(),
+        kind: PeripheralKind::Mouse,
+        connection: live.connection,
+        status,
+        capabilities: PeripheralCapabilities::BATTERY
+            | PeripheralCapabilities::CHARGING
+            | PeripheralCapabilities::DPI
+            | PeripheralCapabilities::POLLING_RATE,
+        battery: Some(BatteryState {
+            percent: Some(eff_pct),
+            raw_percent: Some(live.raw_percent),
+            is_charging: live.charging,
+            is_full,
+            is_cached: false,
+            parts: Vec::new(),
+        }),
+        dpi,
+        updated_at: Utc::now(),
+    }
 }
 
 /// Polls Incott mice over USB HID (read-only).
@@ -302,6 +369,23 @@ pub fn poll_incott_devices(
     use_li_ion_curve: bool,
     session: &mut IncottSessionState,
 ) -> Vec<PeripheralState> {
+    poll_incott_devices_at(
+        transport,
+        devices,
+        use_li_ion_curve,
+        session,
+        Instant::now(),
+    )
+}
+
+/// Deterministic timestamp variant of [`poll_incott_devices`] (used by tests to verify sleep grace windows).
+pub fn poll_incott_devices_at(
+    transport: &dyn HidTransport,
+    devices: &[HidDeviceInfo],
+    use_li_ion_curve: bool,
+    session: &mut IncottSessionState,
+    now: Instant,
+) -> Vec<PeripheralState> {
     let mut out = Vec::new();
 
     // Prune stale persistent handles for devices that were unplugged.
@@ -313,6 +397,12 @@ pub fn poll_incott_devices(
     session
         .device_info
         .retain(|p, _| active_paths.contains(p.as_str()));
+    let active_ids: std::collections::HashSet<String> = devices
+        .iter()
+        .filter(|d| matches_incott(d))
+        .map(|d| format!("incott:{:04x}", d.product_id))
+        .collect();
+    session.last_live.retain(|id, _| active_ids.contains(id));
 
     let mut cable_reported_live = false;
 
@@ -412,6 +502,7 @@ pub fn poll_incott_devices(
 
             if io_broken {
                 session.handles.remove(&dev.path);
+                session.last_live.remove(&stable_id);
                 continue;
             }
 
@@ -455,22 +546,6 @@ pub fn poll_incott_devices(
             };
 
             let state = if let Some(push) = push_reading {
-                let (eff_pct, is_full) = if use_li_ion_curve {
-                    calibrate_incott_li_ion(push.percent_raw, push.charging, is_cable)
-                } else {
-                    (
-                        push.percent_raw,
-                        is_cable && !push.charging && push.percent_raw >= 95,
-                    )
-                };
-                let status = if push.charging {
-                    DeviceStatus::Charging
-                } else if is_full {
-                    DeviceStatus::Full
-                } else {
-                    DeviceStatus::Online
-                };
-
                 let last_dpi = session.last_dpi.get(&stable_id).copied();
                 let dpi_state = push.dpi_x.map(|dx| {
                     let changed_at_ms = if last_dpi != Some(dx) {
@@ -488,35 +563,30 @@ pub fn poll_incott_devices(
                     }
                 });
 
+                let mut stored_dpi = dpi_state.clone();
+                if let Some(d) = stored_dpi.as_mut() {
+                    d.changed_at_ms = 0;
+                }
+                let live = IncottLastLive {
+                    received_at: now,
+                    model_name: dev_info.model_name,
+                    connection,
+                    wired: is_cable,
+                    raw_percent: push.percent_raw,
+                    charging: push.charging,
+                    dpi: stored_dpi,
+                };
+                session.last_live.insert(stable_id.clone(), live.clone());
+
                 if is_cable {
                     cable_reported_live = true;
                 }
 
-                PeripheralState {
-                    id: stable_id,
-                    default_name: dev_info.model_name.to_string(),
-                    driver_id: "incott".to_string(),
-                    kind: PeripheralKind::Mouse,
-                    connection,
-                    status,
-                    capabilities: PeripheralCapabilities::BATTERY
-                        | PeripheralCapabilities::CHARGING
-                        | PeripheralCapabilities::DPI
-                        | PeripheralCapabilities::POLLING_RATE,
-                    battery: Some(BatteryState {
-                        percent: Some(eff_pct),
-                        raw_percent: Some(push.percent_raw),
-                        is_charging: push.charging,
-                        is_full,
-                        is_cached: false,
-                        parts: Vec::new(),
-                    }),
-                    dpi: dpi_state,
-                    updated_at: Utc::now(),
-                }
+                build_live_incott_state(stable_id, &live, dpi_state, use_li_ion_curve)
             } else if let Some((raw_pct, charging)) = feature_reading {
                 // On wireless dongle, 0% without charging from 0x89 means mouse is asleep/off -> keep cache!
                 if !is_cable && raw_pct == 0 && !charging {
+                    session.last_live.remove(&stable_id);
                     PeripheralState {
                         id: stable_id,
                         default_name: dev_info.model_name.to_string(),
@@ -533,46 +603,41 @@ pub fn poll_incott_devices(
                         updated_at: Utc::now(),
                     }
                 } else {
-                    let (eff_pct, is_full) = if use_li_ion_curve {
-                        calibrate_incott_li_ion(raw_pct, charging, is_cable)
-                    } else {
-                        (raw_pct, is_cable && !charging && raw_pct >= 95)
+                    let prev_dpi = session
+                        .last_live
+                        .get(&stable_id)
+                        .and_then(|l| l.dpi.clone());
+                    let live = IncottLastLive {
+                        received_at: now,
+                        model_name: dev_info.model_name,
+                        connection,
+                        wired: is_cable,
+                        raw_percent: raw_pct,
+                        charging,
+                        dpi: prev_dpi.clone(),
                     };
-                    let status = if charging {
-                        DeviceStatus::Charging
-                    } else if is_full {
-                        DeviceStatus::Full
-                    } else {
-                        DeviceStatus::Online
-                    };
+                    session.last_live.insert(stable_id.clone(), live.clone());
                     if is_cable {
                         cable_reported_live = true;
                     }
-                    PeripheralState {
-                        id: stable_id,
-                        default_name: dev_info.model_name.to_string(),
-                        driver_id: "incott".to_string(),
-                        kind: PeripheralKind::Mouse,
-                        connection,
-                        status,
-                        capabilities: PeripheralCapabilities::BATTERY
-                            | PeripheralCapabilities::CHARGING
-                            | PeripheralCapabilities::DPI
-                            | PeripheralCapabilities::POLLING_RATE,
-                        battery: Some(BatteryState {
-                            percent: Some(eff_pct),
-                            raw_percent: Some(raw_pct),
-                            is_charging: charging,
-                            is_full,
-                            is_cached: false,
-                            parts: Vec::new(),
-                        }),
-                        dpi: None,
-                        updated_at: Utc::now(),
-                    }
+                    build_live_incott_state(stable_id, &live, prev_dpi, use_li_ion_curve)
                 }
+            } else if let Some(prev) = session.last_live.get(&stable_id).cloned()
+                && now.saturating_duration_since(prev.received_at)
+                    < if prev.charging {
+                        INCOTT_CHARGING_GRACE
+                    } else {
+                        INCOTT_ONLINE_GRACE
+                    }
+            {
+                // Still within grace window between periodic 8K status pushes: preserve live Online/Charging!
+                if is_cable {
+                    cable_reported_live = true;
+                }
+                build_live_incott_state(stable_id, &prev, prev.dpi.clone(), use_li_ion_curve)
             } else {
-                // Dongle is plugged in, mouse pushed nothing -> Asleep (cache retains last % & DPI!).
+                // Grace window expired (or never pushed since startup) -> Asleep (cache retains last % & DPI!).
+                session.last_live.remove(&stable_id);
                 PeripheralState {
                     id: stable_id,
                     default_name: dev_info.model_name.to_string(),

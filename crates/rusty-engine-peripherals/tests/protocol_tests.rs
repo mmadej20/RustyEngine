@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusty_engine_core::models::PeripheralsConfig;
 use rusty_engine_core::peripherals::{DeviceStatus, PeripheralKind};
@@ -238,7 +238,7 @@ fn incott_sleep_retains_cached_battery_and_dpi_never_shows_zero() {
         vec![0x09, 0x8F, 0x01, 12, 2, 241, 0, 0, 0x5A],
     ])));
 
-    let transport = Arc::new(MockTransport {
+    let transport: Arc<dyn HidTransport> = Arc::new(MockTransport {
         devices: vec![HidDeviceInfo {
             path: "mock://incott-8k".to_string(),
             vendor_id: incott::VENDOR_PIXART,
@@ -259,7 +259,7 @@ fn incott_sleep_retains_cached_battery_and_dpi_never_shows_zero() {
     let tmp_cache = std::env::temp_dir().join("rusty_engine_test_incott_cache.json");
     let _ = std::fs::remove_file(&tmp_cache);
 
-    let manager = PeripheralManager::with_transport(transport, tmp_cache.clone());
+    let manager = PeripheralManager::with_transport(Arc::clone(&transport), tmp_cache.clone());
     let cfg = PeripheralsConfig {
         enable_bluetooth: false,
         enable_controllers: false,
@@ -273,15 +273,88 @@ fn incott_sleep_retains_cached_battery_and_dpi_never_shows_zero() {
     assert_eq!(list1[0].effective_battery_percent(), Some(76));
     assert_eq!(list1[0].dpi.as_ref().map(|d| d.dpi_x), Some(1600));
 
-    // Poll 2: Asleep -> MUST retain 76% and 1600 DPI from cache instead of 0% / None!
+    // Poll 2 (immediate silent poll within 90s grace): stays Online instead of flickering to Asleep!
     let list2 = manager.poll_once(&cfg, false);
     assert_eq!(list2.len(), 1);
-    assert_eq!(list2[0].status, DeviceStatus::Asleep);
+    assert_eq!(list2[0].status, DeviceStatus::Online);
     assert_eq!(list2[0].effective_battery_percent(), Some(76));
-    assert!(list2[0].battery.as_ref().unwrap().is_cached);
+    assert!(!list2[0].battery.as_ref().unwrap().is_cached);
     assert_eq!(list2[0].dpi.as_ref().map(|d| d.dpi_x), Some(1600));
 
+    // Flush cache and simulate a fresh daemon startup while mouse is asleep (no pushes yet):
+    // MUST hydrate 76% and 1600 DPI from disk cache as Asleep instead of 0% / None!
+    manager.flush_cache();
+    let manager_after_restart = PeripheralManager::with_transport(transport, tmp_cache.clone());
+    let list3 = manager_after_restart.poll_once(&cfg, true);
+    assert_eq!(list3.len(), 1);
+    assert_eq!(list3[0].status, DeviceStatus::Asleep);
+    assert_eq!(list3[0].effective_battery_percent(), Some(76));
+    assert!(list3[0].battery.as_ref().unwrap().is_cached);
+    assert_eq!(list3[0].dpi.as_ref().map(|d| d.dpi_x), Some(1600));
+
     let _ = std::fs::remove_file(&tmp_cache);
+}
+
+#[test]
+fn incott_charging_status_persists_across_silent_polls_until_grace_expires() {
+    let inputs = Arc::new(Mutex::new(VecDeque::from([
+        // Poll 1: Mouse on 8K dongle pushes 82% WITH charging bit (0x80 | 82 = 0xD2) and 1600 DPI
+        vec![0x09, 0x80 | 82, 0x24, 4, 0x00, 31, 31, 0x11, 0x00],
+    ])));
+    let features = Arc::new(Mutex::new(VecDeque::from([vec![
+        0x09, 0x8F, 0x01, 14, 2, 241, 0, 0, 0x5A,
+    ]])));
+
+    let devices = vec![HidDeviceInfo {
+        path: "mock://incott-8k-chg".to_string(),
+        vendor_id: incott::VENDOR_PIXART,
+        product_id: incott::PID_WIRELESS_DONGLE,
+        usage_page: incott::USAGE_PAGE_INCOTT,
+        usage: incott::USAGE_INCOTT,
+        interface_number: Some(3),
+        product_string: Some("incott 8K wireless mouse".to_string()),
+        manufacturer_string: None,
+        input_report_len: 33,
+        output_report_len: 33,
+        feature_report_len: 9,
+    }];
+    let transport = MockTransport {
+        devices: devices.clone(),
+        inputs,
+        features,
+    };
+    let mut session = incott::IncottSessionState::default();
+    let t0 = Instant::now();
+
+    // T0: Live push reports Charging 82%
+    let r0 = incott::poll_incott_devices_at(&transport, &devices, true, &mut session, t0);
+    assert_eq!(r0[0].status, DeviceStatus::Charging);
+    assert!(r0[0].is_charging());
+    assert_eq!(r0[0].effective_battery_percent(), Some(82));
+
+    // T0 + 10s (silent poll): MUST stay Charging and NOT drop is_charging to false
+    let r1 = incott::poll_incott_devices_at(
+        &transport,
+        &devices,
+        true,
+        &mut session,
+        t0 + Duration::from_secs(10),
+    );
+    assert_eq!(r1[0].status, DeviceStatus::Charging);
+    assert!(r1[0].is_charging());
+    assert_eq!(r1[0].effective_battery_percent(), Some(82));
+    assert_eq!(r1[0].dpi.as_ref().map(|d| d.changed_at_ms), Some(0));
+
+    // T0 + 181s (past INCOTT_CHARGING_GRACE): transitions cleanly to Asleep
+    let r2 = incott::poll_incott_devices_at(
+        &transport,
+        &devices,
+        true,
+        &mut session,
+        t0 + incott::INCOTT_CHARGING_GRACE + Duration::from_secs(1),
+    );
+    assert_eq!(r2[0].status, DeviceStatus::Asleep);
+    assert!(!r2[0].is_charging());
 }
 
 #[test]
