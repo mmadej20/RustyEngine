@@ -259,11 +259,48 @@ mod win_impl {
         exit_event: OwnedHandle,
     }
 
+    fn signal_show_event(show_event_name: &[u16]) {
+        unsafe {
+            if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(show_event_name.as_ptr()))
+            {
+                let _ = AllowSetForegroundWindow(u32::MAX);
+                let _ = SetEvent(ev);
+                let _ = CloseHandle(ev);
+            }
+        }
+    }
+
+    fn signal_exit_event(exit_event_name: &[u16]) {
+        unsafe {
+            if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(exit_event_name.as_ptr()))
+            {
+                let _ = SetEvent(ev);
+                let _ = CloseHandle(ev);
+            }
+        }
+    }
+
     impl SingleInstanceGuard {
         pub fn try_acquire(is_elevated: bool, show_existing: bool) -> Option<Self> {
-            let m_name = to_wide(MUTEX_NAME);
-            let s_name = to_wide(SHOW_EVENT_NAME);
-            let e_name = to_wide(EXIT_EVENT_NAME);
+            Self::try_acquire_named(
+                MUTEX_NAME,
+                SHOW_EVENT_NAME,
+                EXIT_EVENT_NAME,
+                is_elevated,
+                show_existing,
+            )
+        }
+
+        pub(crate) fn try_acquire_named(
+            mutex_name: &str,
+            show_event_name: &str,
+            exit_event_name: &str,
+            is_elevated: bool,
+            show_existing: bool,
+        ) -> Option<Self> {
+            let m_name = to_wide(mutex_name);
+            let s_name = to_wide(show_event_name);
+            let e_name = to_wide(exit_event_name);
             let show_sec = SharedSecurityAttrs::new_show_event_only();
             let show_sa_ptr = show_sec.as_ref().map(SharedSecurityAttrs::as_ptr);
 
@@ -273,13 +310,8 @@ mod win_impl {
                     Ok(h) => OwnedHandle(h),
                     Err(_) if GetLastError() == ERROR_ACCESS_DENIED => {
                         // Existing elevated instance: signal show_event (accessible via minimal SDDL).
-                        if show_existing
-                            && let Ok(ev) =
-                                OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(s_name.as_ptr()))
-                        {
-                            let _ = AllowSetForegroundWindow(u32::MAX);
-                            let _ = SetEvent(ev);
-                            let _ = CloseHandle(ev);
+                        if show_existing {
+                            signal_show_event(&s_name);
                         }
                         return None;
                     }
@@ -287,6 +319,25 @@ mod win_impl {
                 };
 
                 let already_exists = GetLastError() == ERROR_ALREADY_EXISTS;
+
+                if already_exists {
+                    if is_elevated {
+                        signal_exit_event(&e_name);
+                        let w = WaitForSingleObject(mutex.0, 12_000);
+                        if w != WAIT_OBJECT_0 && w != WAIT_ABANDONED {
+                            return None;
+                        }
+                    } else {
+                        // Signal the running instance using OpenEventW(EVENT_MODIFY_STATE) rather than
+                        // CreateEventW, because the restricted AU SDDL on show_event grants only
+                        // SYNCHRONIZE | EVENT_MODIFY_STATE to non-elevated callers.
+                        if show_existing {
+                            signal_show_event(&s_name);
+                        }
+                        return None;
+                    }
+                }
+
                 // Fall back to default SD if caller is Low-IL and cannot assign a Medium mandatory label.
                 let show_event = OwnedHandle(
                     CreateEventW(show_sa_ptr, false, false, PCWSTR(s_name.as_ptr()))
@@ -295,22 +346,6 @@ mod win_impl {
                 );
                 let exit_event =
                     OwnedHandle(CreateEventW(None, false, false, PCWSTR(e_name.as_ptr())).ok()?);
-
-                if already_exists {
-                    if is_elevated {
-                        let _ = SetEvent(exit_event.0);
-                        let w = WaitForSingleObject(mutex.0, 12_000);
-                        if w != WAIT_OBJECT_0 && w != WAIT_ABANDONED {
-                            return None;
-                        }
-                    } else {
-                        if show_existing {
-                            let _ = AllowSetForegroundWindow(u32::MAX);
-                            let _ = SetEvent(show_event.0);
-                        }
-                        return None;
-                    }
-                }
 
                 Some(Self {
                     mutex,
@@ -1029,5 +1064,40 @@ mod tests {
         assert!(!is_exe_in_protected_install_dir(Path::new(
             r"C:\Users\Alice\Downloads\RustyEngine\RustyEngine.exe"
         )));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn single_instance_second_non_elevated_launch_signals_show_event() {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let m_name = format!("Local\\RustyEngineTest_{id}");
+        let s_name = format!("Local\\RustyEngineTest_{id}.Show");
+        let e_name = format!("Local\\RustyEngineTest_{id}.Exit");
+
+        let primary =
+            SingleInstanceGuard::try_acquire_named(&m_name, &s_name, &e_name, false, true)
+                .expect("primary instance acquires mutex");
+        assert!(!primary.poll_show_requested());
+
+        // Second non-elevated launch with show_existing=false must not set show_event.
+        assert!(
+            SingleInstanceGuard::try_acquire_named(&m_name, &s_name, &e_name, false, false)
+                .is_none()
+        );
+        assert!(!primary.poll_show_requested());
+
+        // Second non-elevated launch with show_existing=true must signal show_event despite restricted AU SDDL.
+        assert!(
+            SingleInstanceGuard::try_acquire_named(&m_name, &s_name, &e_name, false, true)
+                .is_none()
+        );
+        assert!(
+            primary.poll_show_requested(),
+            "primary instance should receive show signal from second non-elevated launch"
+        );
+        assert!(
+            !primary.poll_show_requested(),
+            "auto-reset show_event should clear after being polled"
+        );
     }
 }

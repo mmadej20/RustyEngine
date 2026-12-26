@@ -32,29 +32,8 @@ use crate::pill_window::{PillCommand, spawn_pill_thread};
 use crate::windows_sys::SingleInstanceGuard;
 
 fn create_fallback_tray_icon() -> Icon {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = (y * size + x) * 4;
-            let border = x < 2 || x >= size - 2 || y < 4 || y >= size - 4;
-            let bar = ((17..24).contains(&y) && (6..10).contains(&x))
-                || ((12..24).contains(&y) && (12..16).contains(&x))
-                || ((15..24).contains(&y) && (18..22).contains(&x))
-                || ((9..24).contains(&y) && (24..27).contains(&x));
-            let px = if border {
-                [255, 90, 31, 255]
-            } else if bar {
-                [255, 255, 255, 255]
-            } else if y >= 4 && y < size - 4 {
-                [18, 22, 30, 255]
-            } else {
-                [0, 0, 0, 0]
-            };
-            rgba[idx..idx + 4].copy_from_slice(&px);
-        }
-    }
-    Icon::from_rgba(rgba, size as u32, size as u32).expect("valid fallback tray icon")
+    let (rgba, width, height) = gui::create_app_icon_rgba();
+    Icon::from_rgba(rgba, width, height).expect("valid fallback tray icon")
 }
 
 fn parse_arg_value(args: &[String], flag: &str) -> Option<String> {

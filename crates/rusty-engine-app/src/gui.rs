@@ -32,6 +32,32 @@ enum ActiveTab {
     Settings,
 }
 
+pub(crate) fn create_app_icon_rgba() -> (Vec<u8>, u32, u32) {
+    let size = 32usize;
+    let mut rgba = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            let idx = (y * size + x) * 4;
+            let border = x < 2 || x >= size - 2 || y < 4 || y >= size - 4;
+            let bar = ((17..24).contains(&y) && (6..10).contains(&x))
+                || ((12..24).contains(&y) && (12..16).contains(&x))
+                || ((15..24).contains(&y) && (18..22).contains(&x))
+                || ((9..24).contains(&y) && (24..27).contains(&x));
+            let px = if border {
+                [255, 90, 31, 255]
+            } else if bar {
+                [255, 255, 255, 255]
+            } else if y >= 4 && y < size - 4 {
+                [18, 22, 30, 255]
+            } else {
+                [0, 0, 0, 0]
+            };
+            rgba[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+    (rgba, size as u32, size as u32)
+}
+
 pub fn run_editor_client(port: u16, token: String) {
     let client = IpcClient::new(port, token);
     let initial = match client.call(IpcCommand::GetState) {
@@ -40,9 +66,15 @@ pub fn run_editor_client(port: u16, token: String) {
     };
     Localizer::set_language_opt(initial.config.language.as_deref());
 
+    let (icon_rgba, icon_w, icon_h) = create_app_icon_rgba();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustyEngine")
+            .with_icon(Arc::new(egui::IconData {
+                rgba: icon_rgba,
+                width: icon_w,
+                height: icon_h,
+            }))
             .with_inner_size([1040.0, 680.0])
             .with_min_inner_size([840.0, 560.0]),
         ..Default::default()
@@ -444,7 +476,11 @@ impl eframe::App for RustyEditorApp {
                     ),
                     _ => (Color32::GRAY, Localizer::get("Connection_Disconnected")),
                 };
-                ui.colored_label(dot_color, format!("● {label}"));
+                let (dot_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 4.5, dot_color);
+                ui.colored_label(dot_color, label);
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("⏭").clicked() {
@@ -589,8 +625,9 @@ impl eframe::App for RustyEditorApp {
                 egui::Frame::group(ui.style())
                     .fill(Color32::from_rgb(45, 32, 22))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if !self.snapshot.pawnio_installed {
+                                ui.strong(Localizer::get("Driver_WarningTitle"));
                                 ui.label(Localizer::get("Driver_WarningText"));
                                 if self.snapshot.pawnio_bundled {
                                     let busy = self.pawnio_rx.is_some();
@@ -618,6 +655,7 @@ impl eframe::App for RustyEditorApp {
                                     windows_sys::open_url(windows_sys::PAWNIO_WEBSITE);
                                 }
                             } else if !self.snapshot.is_admin {
+                                ui.strong(Localizer::get("Admin_WarningTitle"));
                                 ui.label(Localizer::get("Admin_WarningText"));
                                 if ui.button(Localizer::get("Admin_Restart")).clicked()
                                     && windows_sys::restart_as_administrator()
