@@ -9,11 +9,11 @@ RustyEngine is designed from the ground up as a **minimal-RAM, zero-runtime-over
 ```text
 crates/
 ├── rusty-engine-core/         # Pure platform-independent domain models, config v2->v3 migration,
-│                              # localization (en/pl/uk), 1-bit OLED canvas/font/icons/layouts,
+│                              # localization (en/cs/de/pl/uk), 1-bit OLED canvas/font/icons/layouts,
 │                              # GameSense HTTP client (RUSTY_ENGINE), screen scheduler
 ├── rusty-engine-peripherals/  # Extensible wireless peripheral engine: native Win32 HID transport,
 │                              # persistent anti-sleep cache, Tier 0/1/2 protocol drivers
-├── rusty-engine-telemetry/    # PC hardware telemetry: dynamic NVIDIA NVML, native PawnIO client
+├── rusty-engine-telemetry/    # PC hardware telemetry: dynamic NVIDIA NVML / Intel IGCL, native PawnIO client
 │                              # (AMD Zen 5 1Ah / Intel), HWiNFO64 SHM fallback, native NVMe/battery
 ├── rusty-engine-app/          # Windows tray daemon, Floating Pill Widget (Win32 Layered Window +
 │                              # tiny-skia + ab_glyph), on-demand egui settings editor, Task Scheduler
@@ -34,7 +34,7 @@ A primary engineering goal of RustyEngine is maintaining a **~5–13 MB idle RAM
    - When closed to tray, the child process exits completely, guaranteeing **100% GPU/OpenGL driver memory release** back to Windows, unlimited re-open cycles (never hitting `winit`'s single-`EventLoop`-per-process restriction), and zero starvation of tray or `SingleInstanceGuard` events.
 3. **Floating Pill Widget (`pill_renderer.rs` + `pill_window.rs`)**
    - Rendered using CPU-based software vector rasterization (`tiny-skia` + `ab_glyph`) into a premultiplied BGRA8888 buffer and presented via Win32 `UpdateLayeredWindow` (`AC_SRC_ALPHA`).
-   - **Strictly event-driven** (`MsgWaitForMultipleObjects` + atomic revision counter): redraws occur only when battery %, charging state, DPI, or pill settings change (~0.5 MB memory, ~0% CPU/GPU while idle).
+   - **Strictly event-driven** (`MsgWaitForMultipleObjects` + atomic revision counter): redraws occur only when battery %, charging state, DPI, pill settings, or Windows settings change (~0.5 MB memory, ~0% CPU/GPU while idle).
    - Created with `WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` with multi-monitor magnetic snapping (`MonitorFromWindow`) so it floats cleanly without appearing in `Alt+Tab` or stealing focus from games.
 
 ---
@@ -65,11 +65,16 @@ Wireless gaming mice frequently stop answering queries or report `0%` once they 
    - Dynamically loads `C:\Windows\System32\nvml.dll` at runtime (gracefully skipped on non-NVIDIA systems) and caches all symbol pointers once at startup.
    - Filters out the Blackwell (RTX 50-series) locked `255°C` (`0xFF00`) HotSpot reading automatically.
    - Prioritizes discrete NVIDIA GPUs over integrated Radeon/Intel GPUs when GPU selection is set to `Auto`.
-2. **AMD Ryzen CPUs via PawnIO (`pawnio.rs`)**
-   - Communicates directly with the official signed **PawnIO** kernel driver (`PawnIOLib.dll` loaded from trusted absolute install paths) and the bundled official signed `pawnio\AMDFamily17.bin` module without ever loading unsigned WinRing0 drivers.
+2. **Intel GPUs (`igcl.rs`, `perf_counters.rs`)**
+   - Loads `C:\Windows\System32\ControlLib.dll` (Intel Graphics Control Library, installed by the graphics driver) at runtime, without admin rights. Load and power come from activity and energy counters, so they appear with the second sample.
+   - Video memory in use comes from the Windows `GPU Adapter Memory` performance counter and the total from DXGI, matched by adapter LUID.
+   - Reopens the library after a graphics driver update while the app is running.
+3. **AMD Ryzen and Intel Core CPUs via PawnIO (`pawnio.rs`)**
+   - Communicates directly with the official signed **PawnIO** kernel driver (`PawnIOLib.dll` loaded from trusted absolute install paths) and the bundled official signed `pawnio\AMDFamily17.bin` or `pawnio\IntelMSR.bin` module, chosen by CPUID vendor, without ever loading unsigned WinRing0 drivers.
    - Supports AMD Ryzen Family `17h–1Ah` (including **Ryzen 5 9600X Zen 5 / Granite Ridge `0x1A44`**) via SMN (`0x00059800` `THM_TCON_CUR_TMP`) and RAPL MSRs (`0xC0010299` / `0xC001029B`), strictly synchronized with `Global\Access_PCI` (aborting SMN reads if the mutex cannot be acquired so HWiNFO64 / Ryzen Master never collide).
-3. **Intel CPUs, Motherboards & Native Sensors (`hwinfo_shm.rs`, `windows_native.rs`)**
-   - Bounds-checked **HWiNFO64 Shared Memory** reader (`Global\HWiNFO_SENS_SM2`, synchronized with `Global\HWiNFO_SM2_MUTEX` + `VirtualQuery`) provides Intel CPU, motherboard, and SuperIO fan sensors when HWiNFO64 is running.
+   - Supports Intel Core via MSRs only: package temperature is the limit in `0x1A2` minus the readout in `0x1B1`, package power comes from the RAPL counter `0x611` with the unit in `0x606`.
+4. **Motherboards & Native Sensors (`hwinfo_shm.rs`, `windows_native.rs`)**
+   - Bounds-checked **HWiNFO64 Shared Memory** reader (`Global\HWiNFO_SENS_SM2`, synchronized with `Global\HWiNFO_SM2_MUTEX` + `VirtualQuery`) provides motherboard, SuperIO fan, and GPU hot spot sensors when HWiNFO64 is running, and CPU temperature and power when PawnIO has none.
    - User-mode Windows APIs for NVMe/SATA SMART temperatures, CPU utilization, RAM, network counters, and laptop battery.
 
 ---

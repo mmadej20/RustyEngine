@@ -4,8 +4,9 @@ use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::localization::{Localizer, ScreenNames};
+use crate::localization::{AppLanguage, Localizer, ScreenNames};
 use crate::peripherals::{PeripheralKind, PeripheralState};
+use crate::presets::Preset;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum MetricType {
@@ -107,6 +108,29 @@ pub enum TemperatureUnit {
     Fahrenheit,
 }
 
+impl TemperatureUnit {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Celsius => "°C",
+            Self::Fahrenheit => "°F",
+        }
+    }
+
+    pub fn from_celsius(self, celsius: f64) -> f64 {
+        match self {
+            Self::Celsius => celsius,
+            Self::Fahrenheit => celsius * 9.0 / 5.0 + 32.0,
+        }
+    }
+
+    pub fn to_celsius(self, value: f64) -> f64 {
+        match self {
+            Self::Celsius => value,
+            Self::Fahrenheit => (value - 32.0) * 5.0 / 9.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum NetworkSpeedUnit {
     #[default]
@@ -145,10 +169,11 @@ pub enum PillOrientation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+/// Theme of the pill and of the app window.
 pub enum PillTheme {
-    #[default]
     DarkSteel,
     Light,
+    #[default]
     AutoWindows,
 }
 
@@ -637,6 +662,17 @@ pub struct AppConfig {
     pub updater: UpdaterConfig,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub screens: Vec<ScreenConfig>,
+    /// The editor keeps the edited screen on the keyboard.
+    #[serde(default = "default_true")]
+    pub pin_edited_screen: bool,
+    #[serde(default)]
+    pub app_theme: PillTheme,
+    /// Saved by the user, see `presets.rs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presets: Vec<Preset>,
+    /// Name of the preset chosen or saved last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_preset: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -698,6 +734,10 @@ impl Default for AppConfig {
             pill_widget: PillWidgetConfig::default(),
             updater: UpdaterConfig::default(),
             screens: Vec::new(),
+            pin_edited_screen: true,
+            app_theme: PillTheme::AutoWindows,
+            presets: Vec::new(),
+            active_preset: None,
         }
     }
 }
@@ -747,6 +787,9 @@ impl ScreenConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WidgetSlotConfig {
+    /// A field that is off keeps its settings but is not drawn.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default)]
     pub primary_metric: MetricType,
     #[serde(default)]
@@ -768,6 +811,7 @@ pub struct WidgetSlotConfig {
 impl Default for WidgetSlotConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             primary_metric: MetricType::CpuLoad,
             secondary_metric: MetricType::None,
             custom_label: None,
@@ -781,6 +825,64 @@ impl Default for WidgetSlotConfig {
 }
 
 impl WidgetSlotConfig {
+    /// A field added only because the layout has room for it: off until the user needs it.
+    pub fn unused() -> Self {
+        Self {
+            enabled: false,
+            primary_metric: MetricType::None,
+            ..Default::default()
+        }
+    }
+
+    /// Whether the option to show a progress bar changes anything.
+    pub fn can_choose_bar(&self, layout: LayoutTemplate) -> bool {
+        matches!(
+            layout,
+            LayoutTemplate::TwoLines | LayoutTemplate::HeroSingle
+        ) && self.primary_metric.has_percentage()
+    }
+
+    /// Whether the second metric is drawn. In the large layout a progress bar takes its place.
+    pub fn shows_secondary(&self, layout: LayoutTemplate) -> bool {
+        match layout {
+            LayoutTemplate::TwoLines | LayoutTemplate::ThreeLines | LayoutTemplate::Sparkline => {
+                true
+            }
+            LayoutTemplate::HeroSingle => !(self.show_progress_bar && self.can_choose_bar(layout)),
+            LayoutTemplate::Grid2x2 | LayoutTemplate::ProgressBars => false,
+        }
+    }
+
+    pub fn visible_secondary(&self, layout: LayoutTemplate) -> MetricType {
+        if self.shows_secondary(layout)
+            && self.primary_metric.goes_with(self.secondary_metric, layout)
+        {
+            self.secondary_metric
+        } else {
+            MetricType::None
+        }
+    }
+
+    /// Changes the metric. A standard label such as "DL" belongs to the previous one and goes.
+    pub fn set_primary_metric(&mut self, metric: MetricType) {
+        self.primary_metric = metric;
+        let is_standard = self.custom_label.as_deref().is_some_and(|label| {
+            let label = label.trim();
+            ["CT", "GT"].contains(&label)
+                || MetricCatalog::ALL.iter().any(|m| m.short_label == label)
+        });
+        if is_standard {
+            self.custom_label = None;
+        }
+        if metric.needs_source() && self.secondary_metric.needs_source() {
+            self.secondary_metric = MetricType::None;
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.enabled && self.primary_metric != MetricType::None
+    }
+
     pub fn effective_label(&self) -> String {
         match &self.custom_label {
             Some(lbl) if !lbl.trim().is_empty() => lbl.trim().to_string(),
@@ -849,6 +951,9 @@ impl BatteryAlertConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PeripheralsConfig {
+    /// Master switch for everything that deals with wireless devices.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default = "default_true")]
     pub enable_hid_24ghz: bool,
     #[serde(default = "default_true")]
@@ -872,6 +977,7 @@ pub struct PeripheralsConfig {
 impl Default for PeripheralsConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             enable_hid_24ghz: true,
             enable_bluetooth: true,
             enable_controllers: true,
@@ -886,7 +992,8 @@ impl Default for PeripheralsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PillWidgetConfig {
-    #[serde(default = "default_true")]
+    /// Off by default: the pill is useful only with wireless peripherals.
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub always_on_top: bool,
@@ -924,7 +1031,7 @@ pub struct PillWidgetConfig {
 impl Default for PillWidgetConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             always_on_top: true,
             lock_position: false,
             click_through: false,
@@ -936,7 +1043,7 @@ impl Default for PillWidgetConfig {
             opacity: 0.92,
             scale: 1.0,
             orientation: PillOrientation::Horizontal,
-            theme: PillTheme::DarkSteel,
+            theme: PillTheme::AutoWindows,
             pos_x: None,
             pos_y: None,
             device_order: Vec::new(),
@@ -965,6 +1072,20 @@ pub enum AlertKind {
     Gpu,
     LowBattery,
     Test,
+}
+
+impl AlertKind {
+    /// Heading of the alert screen in the language of the app.
+    pub fn title(self) -> String {
+        self.title_in(Localizer::current_language())
+    }
+
+    pub fn title_in(self, lang: AppLanguage) -> String {
+        match self {
+            Self::None => String::new(),
+            _ => Localizer::get_in(&format!("Oled_Alert{self:?}"), lang),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1021,6 +1142,8 @@ pub struct HardwareSnapshot {
 
     // Laptop battery
     pub battery_percent: Option<f32>,
+    /// A portable PC with a battery. A desktop PC with a UPS is not one.
+    pub is_laptop: bool,
 
     // Wireless Peripherals (headsets, mice, keyboards, controllers, Bluetooth)
     pub peripherals: Vec<PeripheralState>,
@@ -1063,6 +1186,7 @@ impl Default for HardwareSnapshot {
             motherboard_temp_c: None,
             primary_fan_rpm: None,
             battery_percent: None,
+            is_laptop: false,
             peripherals: Vec::new(),
             all_sensors: Vec::new(),
             gpu_devices: Vec::new(),
@@ -1132,7 +1256,7 @@ impl HardwareSnapshot {
             let gpu = self.gpu_temp_c.unwrap_or(0.0);
             return AlertStatus {
                 is_active: true,
-                title: "TEMP ALERT!".to_string(),
+                title: AlertKind::CpuAndGpu.title(),
                 detail: format!("CPU {cpu:.0}C  GPU {gpu:.0}C"),
                 current_temp_c: f64::from(cpu.max(gpu)),
                 threshold_c: cfg.cpu_temp_threshold_c.min(cfg.gpu_temp_threshold_c),
@@ -1144,7 +1268,7 @@ impl HardwareSnapshot {
             let cpu = self.cpu_temp_c.unwrap_or(0.0);
             return AlertStatus {
                 is_active: true,
-                title: "CPU HOT!".to_string(),
+                title: AlertKind::Cpu.title(),
                 detail: format!("CPU {cpu:.0}C (>{:.0}C)", cfg.cpu_temp_threshold_c),
                 current_temp_c: f64::from(cpu),
                 threshold_c: cfg.cpu_temp_threshold_c,
@@ -1156,7 +1280,7 @@ impl HardwareSnapshot {
             let gpu = self.gpu_temp_c.unwrap_or(0.0);
             return AlertStatus {
                 is_active: true,
-                title: "GPU HOT!".to_string(),
+                title: AlertKind::Gpu.title(),
                 detail: format!("GPU {gpu:.0}C (>{:.0}C)", cfg.gpu_temp_threshold_c),
                 current_temp_c: f64::from(gpu),
                 threshold_c: cfg.gpu_temp_threshold_c,
@@ -1187,7 +1311,7 @@ impl HardwareSnapshot {
         if let Some((dev, pct, thr)) = lowest {
             return AlertStatus {
                 is_active: true,
-                title: "LOW BATTERY!".to_string(),
+                title: AlertKind::LowBattery.title(),
                 detail: format!("{} {pct}% (<={thr}%)", dev.kind.short_label()),
                 current_temp_c: f64::from(pct),
                 threshold_c: f64::from(thr),
@@ -1195,6 +1319,144 @@ impl HardwareSnapshot {
             };
         }
         AlertStatus::default()
+    }
+}
+
+impl MetricType {
+    /// Whether the value can fill a progress bar. A custom sensor can only if it is a load.
+    pub fn has_percentage(self) -> bool {
+        !matches!(
+            self,
+            Self::None
+                | Self::CpuPower
+                | Self::GpuPower
+                | Self::NetworkDownload
+                | Self::NetworkUpload
+                | Self::MouseDpi
+        ) && !self.is_clock()
+    }
+
+    pub fn is_clock(self) -> bool {
+        matches!(
+            self,
+            Self::ClockTime | Self::ClockTimeShort | Self::ClockDate
+        )
+    }
+
+    /// The fewest and the most decimals that change how the value looks.
+    pub fn decimals(self) -> Option<std::ops::RangeInclusive<u8>> {
+        match self {
+            Self::GpuVramUsed | Self::RamUsedGb => Some(1..=2),
+            Self::None
+            | Self::CpuClock
+            | Self::GpuFanRpm
+            | Self::FanRpm
+            | Self::RamUsedTotal
+            | Self::NetworkDownload
+            | Self::NetworkUpload => None,
+            m if m.is_clock() || m.is_peripheral() => None,
+            _ => Some(0..=2),
+        }
+    }
+
+    /// Whether `second` makes sense next to this metric. The time and the date go together, but
+    /// not with a reading. In the large layout the second metric has a line of its own.
+    pub fn goes_with(self, second: Self, layout: LayoutTemplate) -> bool {
+        let both_clocks = self.is_clock() && second.is_clock();
+        if second == Self::None {
+            true
+        } else if self == second || (self.needs_source() && second.needs_source()) {
+            false
+        } else if both_clocks {
+            (self == Self::ClockDate) != (second == Self::ClockDate)
+        } else {
+            layout == LayoutTemplate::HeroSingle || self.is_clock() == second.is_clock()
+        }
+    }
+
+    /// Whether `custom_sensor_id` says what to show.
+    pub fn needs_source(self) -> bool {
+        matches!(self, Self::CustomSensor | Self::PeripheralBattery)
+    }
+
+    /// Battery or DPI of a wireless device.
+    pub fn is_peripheral(self) -> bool {
+        matches!(
+            self,
+            Self::MouseBattery
+                | Self::HeadsetBattery
+                | Self::KeyboardBattery
+                | Self::ControllerBattery
+                | Self::PeripheralBattery
+                | Self::MouseDpi
+        )
+    }
+}
+
+impl LayoutTemplate {
+    /// The graph has a frame of its own instead.
+    pub fn has_dividers(self) -> bool {
+        self != Self::Sparkline
+    }
+
+    pub fn has_icons(self) -> bool {
+        !matches!(self, Self::Grid2x2 | Self::HeroSingle)
+    }
+
+    /// Letters of a label that fit next to the value.
+    pub fn label_chars(self) -> usize {
+        match self {
+            Self::Grid2x2 => 3,
+            Self::ProgressBars => 4,
+            _ => 12,
+        }
+    }
+}
+
+impl ScreenConfig {
+    /// Whether the screen shows nothing but wireless devices.
+    pub fn is_peripherals_only(&self) -> bool {
+        let used = MetricCatalog::required_slot_count(self.layout);
+        let mut metrics = self
+            .slots
+            .iter()
+            .take(used)
+            .filter(|s| s.is_active())
+            .flat_map(|s| [s.primary_metric, s.visible_secondary(self.layout)])
+            .filter(|m| *m != MetricType::None)
+            .peekable();
+        metrics.peek().is_some() && metrics.all(MetricType::is_peripheral)
+    }
+
+    /// The screen as it looks while wireless devices are turned off: their metrics give their
+    /// place to the others. A screen with nothing else stays as it is, see `is_in_rotation`.
+    pub fn without_peripherals(mut self) -> Self {
+        if self.is_peripherals_only() {
+            return self;
+        }
+        let layout = self.layout;
+        for slot in &mut self.slots {
+            let secondary = slot.visible_secondary(layout);
+            if secondary.is_peripheral() {
+                slot.secondary_metric = MetricType::None;
+            }
+            if slot.primary_metric.is_peripheral() {
+                if secondary == MetricType::None || secondary.is_peripheral() {
+                    slot.enabled = false;
+                } else {
+                    slot.set_primary_metric(secondary);
+                    slot.secondary_metric = MetricType::None;
+                }
+            }
+        }
+        self
+    }
+}
+
+impl AppConfig {
+    /// Screens of wireless devices would only show dashes while those are turned off.
+    pub fn is_in_rotation(&self, screen: &ScreenConfig) -> bool {
+        screen.enabled && (self.peripherals.enabled || !screen.is_peripherals_only())
     }
 }
 

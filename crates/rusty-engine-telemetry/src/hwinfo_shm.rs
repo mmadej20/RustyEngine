@@ -8,6 +8,7 @@ pub struct HwinfoSnapshot {
     pub cpu_temp_c: Option<f32>,
     pub cpu_power_watts: Option<f32>,
     pub motherboard_temp_c: Option<f32>,
+    pub gpu_hot_spot_temp_c: Option<f32>,
     pub primary_fan_rpm: Option<f32>,
     pub sensors: Vec<SensorInfo>,
 }
@@ -72,6 +73,8 @@ pub fn parse_hwinfo_shm_bytes(buf: &[u8]) -> Option<HwinfoSnapshot> {
         let r_id = read_u32_le(buf, base + 8)?;
         let label_orig = decode_cp1252_cstr(&buf[base + 12..base + 140]);
         let label_user = decode_cp1252_cstr(&buf[base + 140..base + 268]);
+        // HWiNFO64 translates the user label, while the original one is always English.
+        let lower = format!("{label_orig}\n{label_user}").to_ascii_lowercase();
         let label = if label_user.is_empty() {
             label_orig
         } else {
@@ -99,12 +102,15 @@ pub fn parse_hwinfo_shm_bytes(buf: &[u8]) -> Option<HwinfoSnapshot> {
             _ => "Other",
         };
 
-        let lower = label.to_ascii_lowercase();
         if r_type == 1 && val > 1.0 && val < 130.0 {
             if out.cpu_temp_c.is_none()
                 && (lower.contains("tctl/tdie") || lower.contains("cpu package"))
             {
                 out.cpu_temp_c = Some(val);
+            } else if out.gpu_hot_spot_temp_c.is_none()
+                && (lower.contains("hot spot") || lower.contains("hotspot"))
+            {
+                out.gpu_hot_spot_temp_c = Some(val);
             } else if out.motherboard_temp_c.is_none()
                 && (lower.contains("motherboard") || lower.contains("system"))
             {
@@ -258,8 +264,8 @@ mod tests {
         dst[n] = 0;
     }
 
-    #[test]
-    fn parses_valid_hwinfo_buffer_and_cp1252_degree_unit() {
+    /// One sensor with one temperature reading.
+    fn buffer(sensor: &[u8], label: &[u8], value: f64) -> Vec<u8> {
         let sensor_off = HEADER_SIZE;
         let reading_off = sensor_off + MIN_SENSOR_SIZE;
         let total = reading_off + MIN_READING_SIZE;
@@ -273,25 +279,33 @@ mod tests {
         buf[36..40].copy_from_slice(&(MIN_READING_SIZE as u32).to_le_bytes());
         buf[40..44].copy_from_slice(&1u32.to_le_bytes());
 
-        write_cstr(
-            &mut buf[sensor_off + 136..sensor_off + 264],
-            b"AMD Ryzen 5 9600X",
-        );
+        write_cstr(&mut buf[sensor_off + 136..sensor_off + 264], sensor);
 
         buf[reading_off..reading_off + 4].copy_from_slice(&1u32.to_le_bytes()); // Temp
         buf[reading_off + 4..reading_off + 8].copy_from_slice(&0u32.to_le_bytes());
         buf[reading_off + 8..reading_off + 12].copy_from_slice(&42u32.to_le_bytes());
-        write_cstr(
-            &mut buf[reading_off + 140..reading_off + 268],
-            b"CPU (Tctl/Tdie)",
-        );
+        write_cstr(&mut buf[reading_off + 140..reading_off + 268], label);
         // Windows-1252 degree sign 0xB0 + 'C'
         write_cstr(
             &mut buf[reading_off + 268..reading_off + 284],
             &[0xB0, b'C'],
         );
-        buf[reading_off + 284..reading_off + 292].copy_from_slice(&56.5f64.to_le_bytes());
+        buf[reading_off + 284..reading_off + 292].copy_from_slice(&value.to_le_bytes());
+        buf
+    }
 
+    #[test]
+    fn gpu_hot_spot_is_not_mistaken_for_another_temperature() {
+        let buf = buffer(b"GPU [#0]", b"GPU Hot Spot Temperature", 61.0);
+        let snap = parse_hwinfo_shm_bytes(&buf).expect("valid snapshot");
+        assert_eq!(snap.gpu_hot_spot_temp_c, Some(61.0));
+        assert_eq!(snap.cpu_temp_c, None);
+        assert_eq!(snap.motherboard_temp_c, None);
+    }
+
+    #[test]
+    fn parses_valid_hwinfo_buffer_and_cp1252_degree_unit() {
+        let buf = buffer(b"AMD Ryzen 5 9600X", b"CPU (Tctl/Tdie)", 56.5);
         let snap = parse_hwinfo_shm_bytes(&buf).expect("valid snapshot");
         assert_eq!(snap.cpu_temp_c, Some(56.5));
         assert_eq!(snap.sensors.len(), 1);
@@ -312,5 +326,15 @@ mod tests {
         bad[36..40].copy_from_slice(&(MIN_READING_SIZE as u32).to_le_bytes());
         bad[40..44].copy_from_slice(&1u32.to_le_bytes());
         assert!(parse_hwinfo_shm_bytes(&bad).is_none());
+    }
+
+    #[test]
+    fn sensors_are_found_when_hwinfo_runs_in_another_language() {
+        let mut buf = buffer(b"CPU [#0]", "ЦП Весь".as_bytes(), 37.0);
+        let original = buf.len() - MIN_READING_SIZE + 12;
+        write_cstr(&mut buf[original..original + 128], b"CPU Package");
+        let snap = parse_hwinfo_shm_bytes(&buf).expect("valid snapshot");
+        assert_eq!(snap.cpu_temp_c, Some(37.0));
+        assert_eq!(snap.sensors[0].sensor_name, "ЦП Весь");
     }
 }

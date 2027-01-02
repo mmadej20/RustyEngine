@@ -1,71 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <defs>
-    <!-- Dark metallic background -->
-    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#1A2130"/>
-      <stop offset="55%" stop-color="#111620"/>
-      <stop offset="100%" stop-color="#090C12"/>
-    </linearGradient>
-
-    <!-- SteelSeries signature orange gradient -->
-    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#FF7A2F"/>
-      <stop offset="50%" stop-color="#FF5A1F"/>
-      <stop offset="100%" stop-color="#D93D0A"/>
-    </linearGradient>
-
-    <!-- OLED glow gradient -->
-    <linearGradient id="oledFill" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#FF5A1F" stop-opacity="0.45"/>
-      <stop offset="100%" stop-color="#FF5A1F" stop-opacity="0.02"/>
-    </linearGradient>
-
-    <!-- Crisp OLED pulse line -->
-    <linearGradient id="pulseGrad" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#EAF6FF"/>
-      <stop offset="65%" stop-color="#FFFFFF"/>
-      <stop offset="100%" stop-color="#FF8C42"/>
-    </linearGradient>
-  </defs>
-
-  <!-- Outer rounded badge -->
-  <rect x="10" y="10" width="236" height="236" rx="52" fill="url(#bgGrad)" stroke="url(#accentGrad)" stroke-width="8"/>
-
-  <!-- Subtle inner bevel -->
-  <rect x="22" y="22" width="212" height="212" rx="42" fill="none" stroke="#283347" stroke-width="2"/>
-
-  <!-- SteelSeries-inspired precision ring / radar arc in upper-left -->
-  <circle cx="88" cy="84" r="34" fill="none" stroke="#FF5A1F" stroke-width="5" stroke-dasharray="145 70" stroke-linecap="round" opacity="0.9"/>
-  <circle cx="88" cy="84" r="19" fill="none" stroke="#EAF6FF" stroke-width="3.5" opacity="0.85"/>
-  <circle cx="88" cy="84" r="6" fill="#FF5A1F"/>
-
-  <!-- Top-right telemetry status pills (CPU / GPU indicators) -->
-  <rect x="142" y="56" width="68" height="14" rx="7" fill="#1F293B"/>
-  <rect x="142" y="56" width="48" height="14" rx="7" fill="url(#accentGrad)"/>
-
-  <rect x="142" y="80" width="68" height="14" rx="7" fill="#1F293B"/>
-  <rect x="142" y="80" width="58" height="14" rx="7" fill="#EAF6FF"/>
-
-  <rect x="142" y="104" width="68" height="10" rx="5" fill="#1F293B"/>
-  <rect x="142" y="104" width="34" height="10" rx="5" fill="#64748B"/>
-
-  <!-- OLED Screen bezel at bottom half -->
-  <rect x="38" y="134" width="180" height="78" rx="14" fill="#070A0F" stroke="#334155" stroke-width="4"/>
-
-  <!-- Subtle horizontal OLED scan grid -->
-  <line x1="48" y1="154" x2="208" y2="154" stroke="#162032" stroke-width="1.5"/>
-  <line x1="48" y1="174" x2="208" y2="174" stroke="#162032" stroke-width="1.5"/>
-  <line x1="48" y1="194" x2="208" y2="194" stroke="#162032" stroke-width="1.5"/>
-
-  <!-- Sparkline filled area inside OLED -->
-  <path d="M 48 202 L 48 184 L 74 184 L 92 152 L 112 192 L 136 164 L 160 174 L 182 146 L 208 162 L 208 202 Z"
-        fill="url(#oledFill)"/>
-
-  <!-- Crisp telemetry pulse waveform -->
-  <path d="M 48 184 L 74 184 L 92 152 L 112 192 L 136 164 L 160 174 L 182 146 L 208 162"
-        fill="none" stroke="url(#pulseGrad)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
-
-  <!-- Glowing live data dot -->
-  <circle cx="208" cy="162" r="6" fill="#FF5A1F"/>
-  <circle cx="208" cy="162" r="2.8" fill="#FFFFFF"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="256" height="256" shape-rendering="crispEdges">
+  <!-- Same drawing as create_app_icon_rgba() in rusty-engine-app/src/gui.rs -->
+  <rect x="0" y="0" width="32" height="32" fill="#FF5A1F"/>
+  <rect x="2" y="4" width="28" height="24" fill="#12161E"/>
+  <rect x="6" y="17" width="4" height="7" fill="#FFFFFF"/>
+  <rect x="12" y="12" width="4" height="12" fill="#FFFFFF"/>
+  <rect x="18" y="15" width="4" height="9" fill="#FFFFFF"/>
+  <rect x="24" y="9" width="3" height="15" fill="#FFFFFF"/>
 </svg>

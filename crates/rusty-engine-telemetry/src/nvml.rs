@@ -2,17 +2,7 @@ use std::ffi::{CStr, c_char, c_int, c_uint, c_ulonglong, c_void};
 
 use libloading::Library;
 
-#[derive(Debug, Clone)]
-pub struct NvidiaGpuReading {
-    pub name: String,
-    pub load_percent: Option<f32>,
-    pub temp_c: Option<f32>,
-    pub vram_used_mb: Option<f32>,
-    pub vram_total_mb: Option<f32>,
-    pub vram_percent: Option<f32>,
-    pub power_watts: Option<f32>,
-    pub fan_percent: Option<f32>,
-}
+use crate::gpu::GpuReading;
 
 #[repr(C)]
 #[derive(Default)]
@@ -154,7 +144,7 @@ impl NvmlReader {
         None
     }
 
-    pub fn read_all(&self) -> Vec<NvidiaGpuReading> {
+    pub fn read_all(&self) -> Vec<GpuReading> {
         if !self.initialized {
             return Vec::new();
         }
@@ -225,8 +215,9 @@ impl NvmlReader {
                     (f(dev, &mut pct) == NVML_SUCCESS && pct <= 100).then_some(pct as f32)
                 });
 
-                out.push(NvidiaGpuReading {
+                out.push(GpuReading {
                     name,
+                    hardware_type: "GpuNvidia",
                     load_percent,
                     temp_c,
                     vram_used_mb,
@@ -234,6 +225,7 @@ impl NvmlReader {
                     vram_percent,
                     power_watts,
                     fan_percent,
+                    ..Default::default()
                 });
             }
         }

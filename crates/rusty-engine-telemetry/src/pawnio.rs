@@ -1,7 +1,8 @@
 //! Native Rust interface for the signed Windows **PawnIO** driver (`https://pawnio.eu/`).
 //! Supports AMD Family 17h–1Ah (including Ryzen 5 9600X Zen 5 / Granite Ridge `0x1A44`)
 //! via SMN thermal register `0x00059800` (`THM_TCON_CUR_TMP`) and AMD RAPL MSRs (`0xC0010299`/`0xC001029B`).
-//! Intel CPUs are supported via HWiNFO64 Shared Memory (`hwinfo_shm.rs`) when enabled.
+//! Intel Core CPUs are read through the signed `IntelMSR` module: package temperature from the digital
+//! thermal sensor and package power from RAPL. HWiNFO64 Shared Memory (`hwinfo_shm.rs`) is the fallback.
 
 #[derive(Debug, Clone, Default)]
 pub struct PawnIoCpuReading {
@@ -27,11 +28,62 @@ pub fn decode_amd_smn_tctl_temp(raw_smn: u32) -> Option<f32> {
     }
 }
 
-/// Decodes AMD RAPL `MSR_PWR_UNIT` (0xC0010299) energy status unit (joules per tick).
-/// Bits [12:8] encode ESU => unit = 0.5^ESU joules.
-pub fn decode_amd_rapl_energy_unit(msr_pwr_unit: u64) -> f64 {
+/// Decodes the RAPL energy status unit (joules per tick) of AMD `MSR_PWR_UNIT` (0xC0010299) and
+/// Intel `MSR_RAPL_POWER_UNIT` (0x606). Bits [12:8] encode ESU => unit = 0.5^ESU joules.
+pub fn decode_rapl_energy_unit(msr_pwr_unit: u64) -> f64 {
     let esu = ((msr_pwr_unit >> 8) & 0x1F) as u32;
     0.5f64.powi(esu as i32)
+}
+
+/// Decodes the Intel package temperature (°C). `IA32_PACKAGE_THERM_STATUS` (0x1B1) counts the degrees
+/// left (bits [22:16]) until the limit in `MSR_TEMPERATURE_TARGET` (0x1A2, bits [23:16]).
+pub fn decode_intel_package_temp(therm_status: u64, temperature_target: u64) -> Option<f32> {
+    let limit = (temperature_target >> 16) & 0xFF;
+    let below_limit = (therm_status >> 16) & 0x7F;
+    if !(60..=130).contains(&limit) {
+        return None;
+    }
+    let temp = limit as f32 - below_limit as f32;
+    (temp > 0.0).then_some(temp)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuVendor {
+    Amd,
+    Intel,
+}
+
+impl CpuVendor {
+    pub fn detect() -> Option<Self> {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let id = std::arch::x86_64::__cpuid(0);
+            let mut name = [0u8; 12];
+            name[..4].copy_from_slice(&id.ebx.to_le_bytes());
+            name[4..8].copy_from_slice(&id.edx.to_le_bytes());
+            name[8..].copy_from_slice(&id.ecx.to_le_bytes());
+            Self::from_id(&name)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        None
+    }
+
+    fn from_id(id: &[u8]) -> Option<Self> {
+        match id {
+            b"AuthenticAMD" => Some(Self::Amd),
+            b"GenuineIntel" => Some(Self::Intel),
+            _ => None,
+        }
+    }
+
+    /// Signed PawnIO module that reads this vendor's CPUs.
+    #[cfg(windows)]
+    fn module_file(self) -> &'static str {
+        match self {
+            Self::Amd => "AMDFamily17.bin",
+            Self::Intel => "IntelMSR.bin",
+        }
+    }
 }
 
 /// Checks if the signed PawnIO driver is installed on Windows.
@@ -101,8 +153,13 @@ mod win_impl {
     const AMD_SMN_THM_TCON_CUR_TMP: u64 = 0x0005_9800;
     const MSR_AMD_PWR_UNIT: u64 = 0xC001_0299;
     const MSR_AMD_PKG_ENERGY_STAT: u64 = 0xC001_029B;
+    const MSR_INTEL_TEMPERATURE_TARGET: u64 = 0x1A2;
+    const MSR_INTEL_PACKAGE_THERM_STATUS: u64 = 0x1B1;
+    const MSR_INTEL_RAPL_POWER_UNIT: u64 = 0x606;
+    const MSR_INTEL_PKG_ENERGY_STATUS: u64 = 0x611;
 
     pub struct PawnIoClient {
+        vendor: CpuVendor,
         lib: Library,
         handle: PawnIoHandle,
         pci_mutex: Option<HANDLE>,
@@ -114,8 +171,10 @@ mod win_impl {
 
     impl PawnIoClient {
         /// Attempts to open `PawnIOLib.dll` from trusted absolute install locations and load
-        /// the signed `AMDFamily17.bin` module for AMD Ryzen Family 17h–1Ah (including 9600X) telemetry.
-        pub fn try_open_amd() -> Option<Self> {
+        /// the signed module for the installed CPU: `AMDFamily17.bin` for Ryzen Family 17h–1Ah
+        /// (including 9600X) or `IntelMSR.bin` for Intel Core.
+        pub fn try_open() -> Option<Self> {
+            let vendor = CpuVendor::detect()?;
             // Avoid relative DLL search-order hijacking in elevated processes: use absolute paths only.
             let mut dll_candidates = Vec::new();
             if let Some(install_dir) = read_pawnio_install_location() {
@@ -128,8 +187,8 @@ mod win_impl {
                 .filter(|p| p.is_file())
                 .find_map(|p| unsafe { Library::new(p).ok() })?;
 
-            // Locate signed AMDFamily17.bin before opening the kernel handle so early exit cannot leak it.
-            let mod_bytes = find_module_bytes("AMDFamily17.bin")?;
+            // Locate the signed module before opening the kernel handle so early exit cannot leak it.
+            let mod_bytes = find_module_bytes(vendor.module_file())?;
 
             let mut handle: PawnIoHandle = std::ptr::null_mut();
             let opened = unsafe {
@@ -143,6 +202,7 @@ mod win_impl {
 
             // Construct client immediately so Drop always calls pawnio_close(handle) on any error path.
             let mut client = Self {
+                vendor,
                 lib,
                 handle,
                 pci_mutex: None,
@@ -162,13 +222,17 @@ mod win_impl {
             }
 
             // Global PCI mutex shared with HWiNFO64 / LibreHardwareMonitor for safe SMN access
-            let mutex_name: Vec<u16> = "Global\\Access_PCI\0".encode_utf16().collect();
-            client.pci_mutex =
-                unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())).ok() };
-
-            if let Some(unit_msr) = client.read_msr(MSR_AMD_PWR_UNIT) {
-                client.energy_unit_j = Some(decode_amd_rapl_energy_unit(unit_msr));
+            if vendor == CpuVendor::Amd {
+                let mutex_name: Vec<u16> = "Global\\Access_PCI\0".encode_utf16().collect();
+                client.pci_mutex =
+                    unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())).ok() };
             }
+
+            let unit_msr = match vendor {
+                CpuVendor::Amd => MSR_AMD_PWR_UNIT,
+                CpuVendor::Intel => MSR_INTEL_RAPL_POWER_UNIT,
+            };
+            client.energy_unit_j = client.read_msr(unit_msr).map(decode_rapl_energy_unit);
 
             Some(client)
         }
@@ -217,13 +281,23 @@ mod win_impl {
             val
         }
 
-        pub fn read_amd_cpu(&mut self) -> PawnIoCpuReading {
-            let temp_c = self
-                .read_smn(AMD_SMN_THM_TCON_CUR_TMP)
-                .and_then(decode_amd_smn_tctl_temp);
+        pub fn read_cpu(&mut self) -> PawnIoCpuReading {
+            let (temp_c, energy_msr) = match self.vendor {
+                CpuVendor::Amd => (
+                    self.read_smn(AMD_SMN_THM_TCON_CUR_TMP)
+                        .and_then(decode_amd_smn_tctl_temp),
+                    MSR_AMD_PKG_ENERGY_STAT,
+                ),
+                CpuVendor::Intel => (
+                    self.read_msr(MSR_INTEL_PACKAGE_THERM_STATUS)
+                        .zip(self.read_msr(MSR_INTEL_TEMPERATURE_TARGET))
+                        .and_then(|(status, target)| decode_intel_package_temp(status, target)),
+                    MSR_INTEL_PKG_ENERGY_STATUS,
+                ),
+            };
 
             let package_power_watts = if let (Some(unit), Some(energy_msr)) =
-                (self.energy_unit_j, self.read_msr(MSR_AMD_PKG_ENERGY_STAT))
+                (self.energy_unit_j, self.read_msr(energy_msr))
             {
                 let cur = (energy_msr & 0xFFFF_FFFF) as u32;
                 let now = Instant::now();
@@ -333,10 +407,37 @@ pub struct PawnIoClient;
 
 #[cfg(not(windows))]
 impl PawnIoClient {
-    pub fn try_open_amd() -> Option<Self> {
+    pub fn try_open() -> Option<Self> {
         None
     }
-    pub fn read_amd_cpu(&mut self) -> PawnIoCpuReading {
+    pub fn read_cpu(&mut self) -> PawnIoCpuReading {
         PawnIoCpuReading::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn intel_package_temperature_is_the_distance_to_the_limit() {
+        // Limit 100 °C, 58 degrees below it; the neighbouring status bits must not matter.
+        let target = 0x0064_1400;
+        assert_eq!(decode_intel_package_temp(0x883A_0842, target), Some(42.0));
+        assert_eq!(decode_intel_package_temp(0, target), Some(100.0));
+        assert_eq!(decode_intel_package_temp(0x883A_0842, 0), None);
+    }
+
+    #[test]
+    fn intel_rapl_unit_is_61_microjoules() {
+        // Usual value on Intel Core: ESU = 14.
+        assert!((decode_rapl_energy_unit(0x000A_0E03) - 6.103515625e-5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cpu_vendor_comes_from_the_cpuid_name() {
+        assert_eq!(CpuVendor::from_id(b"GenuineIntel"), Some(CpuVendor::Intel));
+        assert_eq!(CpuVendor::from_id(b"AuthenticAMD"), Some(CpuVendor::Amd));
+        assert_eq!(CpuVendor::from_id(b"Microsoft Hv"), None);
     }
 }

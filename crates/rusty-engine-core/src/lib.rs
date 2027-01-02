@@ -4,6 +4,7 @@ pub mod hardware;
 pub mod localization;
 pub mod models;
 pub mod peripherals;
+pub mod presets;
 pub mod rendering;
 pub mod scheduler;
 pub mod updater;

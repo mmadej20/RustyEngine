@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use rusty_engine_core::localization::Localizer;
 use sha2::{Digest, Sha256};
 
 pub const PAWNIO_WEBSITE: &str = "https://pawnio.eu/";
@@ -809,10 +810,7 @@ mod win_impl {
 
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         if enabled && !is_exe_in_protected_install_dir(&exe) {
-            return Err(
-                "Elevated autostart requires RustyEngine to be installed in Program Files (prevents privilege escalation from user-writable folders)."
-                    .to_string(),
-            );
+            return Err(Localizer::get("Elevated_NeedsProgramFiles"));
         }
 
         // Non-elevated caller: delegate directly to our protected binary via UAC (no pre-UAC temp XML!).
@@ -831,10 +829,9 @@ mod win_impl {
                 return Ok(());
             }
             return Err(if enabled {
-                "Failed to create elevated startup task (UAC declined or insufficient rights)."
-                    .to_string()
+                Localizer::get("Elevated_Declined")
             } else {
-                "Failed to remove elevated startup task.".to_string()
+                Localizer::get("Elevated_RemoveFailed")
             });
         }
 
@@ -882,7 +879,7 @@ mod win_impl {
                 set_startup_enabled(false);
                 Ok(())
             } else {
-                Err("Failed to create elevated startup task.".to_string())
+                Err(Localizer::get("Elevated_CreateFailed"))
             }
         } else {
             let exit_code = Command::new(&schtasks)
@@ -896,7 +893,7 @@ mod win_impl {
             if exit_code == Some(0) || !is_elevated_startup_enabled() {
                 Ok(())
             } else {
-                Err("Failed to remove elevated startup task.".to_string())
+                Err(Localizer::get("Elevated_RemoveFailed"))
             }
         }
     }

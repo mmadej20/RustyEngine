@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 
 use rusty_engine_core::updater::{
     ALL_RELEASES_URL, InstallMode, LATEST_RELEASE_URL, MAX_DOWNLOAD_BYTES, MAX_METADATA_BYTES,
-    ReleaseInfo, embedded_release_pubkey_hex, encode_hex_lower, parse_sha256sums,
+    ReleaseInfo, UPDATES_ENABLED, embedded_release_pubkey_hex, encode_hex_lower, parse_sha256sums,
     select_release_update, verify_ed25519_signature,
 };
 use sha2::{Digest, Sha256};
@@ -42,6 +42,7 @@ const PORTABLE_ALLOWED_REL_PATHS: &[&str] = &[
     "PawnIO_setup.exe",
     "PawnIO-NOTICE.txt",
     "pawnio/AMDFamily17.bin",
+    "pawnio/IntelMSR.bin",
     "pawnio/COPYING.txt",
 ];
 
@@ -592,6 +593,9 @@ pub fn launch_elevated_per_machine_self_update(
 pub fn run_elevated_per_machine_update(
     include_prereleases: bool,
 ) -> Result<ElevatedUpdateOutcome, String> {
+    if !UPDATES_ENABLED {
+        return Err("Updates are disabled in this build".to_string());
+    }
     if !windows_sys::is_running_as_administrator() {
         return Err("--apply-per-machine-update requires Administrator privileges".to_string());
     }
@@ -1277,6 +1281,14 @@ mod winhttp {
 mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn elevated_update_is_refused_while_updates_are_disabled() {
+        if !UPDATES_ENABLED {
+            let err = run_elevated_per_machine_update(false).unwrap_err();
+            assert!(err.contains("disabled"), "{err}");
+        }
+    }
 
     #[test]
     fn extract_portable_zip_rejects_zip_slip_and_reserved_names_and_extracts_allowlisted() {

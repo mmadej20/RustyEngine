@@ -12,14 +12,16 @@ use rusty_engine_core::config::{ConfigPresets, ConfigService};
 use rusty_engine_core::localization::{AppLanguage, Localizer};
 use rusty_engine_core::models::{
     AppConfig, LayoutTemplate, MetricCatalog, MetricType, NetworkSpeedUnit, OledDeviceSpec,
-    OledRenderMode, PillOrientation, PillTheme, ScreenConfig, SparklineStyle, TemperatureUnit,
-    WidgetSlotConfig, localize_screen_names,
+    OledRenderMode, PillOrientation, PillTheme, ScreenConfig, SensorInfo, SparklineStyle,
+    TemperatureUnit, WidgetSlotConfig, localize_screen_names,
 };
 use rusty_engine_core::peripherals::{DeviceStatus, PeripheralKind, PeripheralState};
-use rusty_engine_core::updater::{InstallMode, UpdateStatus};
+use rusty_engine_core::updater::{InstallMode, UPDATES_ENABLED, UpdateStatus};
 
 use crate::ipc::{EditorSnapshot, IpcClient, IpcCommand, IpcResponse};
 use crate::pill_renderer::PillRenderer;
+use crate::theme::{self, Palette};
+use crate::undo::UndoHistory;
 use crate::windows_sys::{self, PawnIoSetupResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +87,7 @@ pub fn run_editor_client(port: u16, token: String) {
         "RustyEngine",
         options,
         Box::new(move |cc| {
-            apply_steelseries_dark_theme(&cc.egui_ctx);
+            theme::install(&cc.egui_ctx);
             let mut app = app;
             app.start_ipc_worker(cc.egui_ctx.clone());
             Ok(Box::new(app))
@@ -260,6 +262,17 @@ fn spawn_ipc_worker(
     (tx, handle)
 }
 
+struct PresetName {
+    text: String,
+    renames_active: bool,
+}
+
+struct Toast {
+    text: String,
+    is_error: bool,
+    until: Instant,
+}
+
 struct RustyEditorApp {
     client: IpcClient,
     config_service: ConfigService,
@@ -277,7 +290,16 @@ struct RustyEditorApp {
     last_oled_bytes: Vec<u8>,
     pill_texture: Option<TextureHandle>,
     pill_renderer: PillRenderer,
-    status_toast: Option<String>,
+    status_toast: Option<Toast>,
+    undo: UndoHistory,
+    /// Identifies the current mouse press, so that one drag is one undo step.
+    press_id: Option<u64>,
+    /// The user is working on the selected screen, so the keyboard keeps showing it.
+    editing_screen: bool,
+    pinned_screen: Option<String>,
+    title_bar_theme: Option<PillTheme>,
+    /// Name being typed for a preset.
+    preset_name: Option<PresetName>,
     pawnio_rx: Option<Receiver<PawnIoSetupResult>>,
     quit_daemon_on_exit: bool,
     show_release_notes: bool,
@@ -314,6 +336,12 @@ impl RustyEditorApp {
             pill_texture: None,
             pill_renderer: PillRenderer::new(),
             status_toast: None,
+            undo: UndoHistory::default(),
+            press_id: None,
+            editing_screen: false,
+            pinned_screen: None,
+            title_bar_theme: None,
+            preset_name: None,
             pawnio_rx: None,
             quit_daemon_on_exit: false,
             show_release_notes: false,
@@ -324,6 +352,64 @@ impl RustyEditorApp {
         let (tx, handle) = spawn_ipc_worker(self.client.clone(), ctx, Arc::clone(&self.shared));
         self.ipc_tx = Some(tx);
         self.ipc_handle = Some(handle);
+    }
+
+    fn notify(&mut self, text: String) {
+        self.status_toast = Some(Toast {
+            text,
+            is_error: false,
+            until: Instant::now() + Duration::from_secs(8),
+        });
+    }
+
+    fn notify_error(&mut self, text: String) {
+        self.status_toast = Some(Toast {
+            text,
+            is_error: true,
+            until: Instant::now() + Duration::from_secs(15),
+        });
+    }
+
+    fn undo_last_change(&mut self) {
+        let Some(cfg) = self.undo.undo(&self.cfg) else {
+            return;
+        };
+        self.cfg = cfg;
+        Localizer::set_language_opt(self.cfg.language.as_deref());
+        self.selected_screen_idx = self
+            .selected_screen_idx
+            .min(self.cfg.screens.len().saturating_sub(1));
+        self.status_toast = None;
+        self.save_config(false);
+    }
+
+    /// Changes made in the same gesture share one undo step: a mouse press, or the keyboard
+    /// focus while typing. The press is remembered for the frame that releases it.
+    fn current_gesture(&mut self, ctx: &egui::Context) -> Option<u64> {
+        let (pressed_at, released) =
+            ctx.input(|i| (i.pointer.press_start_time(), i.pointer.any_released()));
+        if let Some(time) = pressed_at {
+            self.press_id = Some(time.to_bits());
+        } else if !released {
+            self.press_id = None;
+        }
+        self.press_id
+            .or_else(|| ctx.memory(|m| m.focused()).map(|id| id.value()))
+    }
+
+    /// Keeps the edited screen on the keyboard while this window is in use.
+    fn sync_pinned_screen(&mut self, ctx: &egui::Context) {
+        self.editing_screen &= self.tab == ActiveTab::Screens;
+        let focused = ctx.input(|i| i.viewport().focused != Some(false));
+        let wanted = (self.cfg.pin_edited_screen && self.editing_screen && focused)
+            .then(|| self.cfg.screens.get(self.selected_screen_idx))
+            .flatten()
+            .filter(|s| self.cfg.peripherals.enabled || !s.is_peripherals_only())
+            .map(|s| s.id.clone());
+        if wanted != self.pinned_screen {
+            self.pinned_screen = wanted.clone();
+            self.send_command(IpcCommand::PinScreen(wanted));
+        }
     }
 
     fn send_command(&self, cmd: IpcCommand) {
@@ -366,7 +452,7 @@ impl RustyEditorApp {
 
         if let Some(report) = diag {
             ctx.copy_text(report);
-            self.status_toast = Some(Localizer::get("Toast_DiagCopied"));
+            self.notify(Localizer::get("Toast_DiagCopied"));
         }
         if gone || quitting {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -415,6 +501,12 @@ impl eframe::App for RustyEditorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.apply_polled_state(ctx);
 
+        let app_theme = self.cfg.app_theme;
+        theme::apply(ctx, app_theme);
+        if self.title_bar_theme.replace(app_theme) != Some(app_theme) {
+            theme::apply_to_title_bar(ctx, app_theme);
+        }
+
         // Check async PawnIO installer worker completion without blocking UI
         if let Some(rx) = &self.pawnio_rx
             && let Ok(res) = rx.try_recv()
@@ -424,47 +516,47 @@ impl eframe::App for RustyEditorApp {
                 PawnIoSetupResult::Installed => {
                     self.send_command(IpcCommand::ReloadPawnIoDriver);
                     self.snapshot.pawnio_installed = true;
-                    self.status_toast = Some(Localizer::get("Toast_PawnIoInstalled"));
+                    self.notify(Localizer::get("Toast_PawnIoInstalled"));
                 }
                 PawnIoSetupResult::RestartRequired => {
                     self.snapshot.pawnio_installed = true;
-                    self.status_toast = Some(Localizer::get("Toast_PawnIoRestart"));
+                    self.notify(Localizer::get("Toast_PawnIoRestart"));
                 }
                 PawnIoSetupResult::NotInstalled => {
-                    self.status_toast = Some(Localizer::get("Toast_PawnIoCancelled"));
+                    self.notify(Localizer::get("Toast_PawnIoCancelled"));
                 }
             }
         }
 
+        let gesture = self.current_gesture(ctx);
         let mut cfg_dirty = false;
         let mut reset_pill_pos = false;
+        let mut undo_clicked = false;
 
         // Top bar: brand, GameSense status, live OLED preview & playback controls
         egui::TopBottomPanel::top("top_header").show(ctx, |ui| {
+            let pal = Palette::of(ui.visuals());
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("RustyEngine")
                         .size(20.0)
                         .strong()
-                        .color(Color32::from_rgb(255, 90, 31)),
+                        .color(pal.accent),
                 );
                 ui.separator();
 
                 let (dot_color, label) = match self.snapshot.gamesense_state.as_str() {
                     "Connected" => (
-                        Color32::from_rgb(76, 217, 130),
+                        pal.success,
                         Localizer::format(
                             "Connection_Connected",
                             &[&self.snapshot.device_display_name],
                         ),
                     ),
-                    "Connecting" => (
-                        Color32::from_rgb(255, 193, 7),
-                        Localizer::get("Connection_Connecting"),
-                    ),
+                    "Connecting" => (pal.warning, Localizer::get("Connection_Connecting")),
                     "Error" => (
-                        Color32::from_rgb(245, 86, 86),
+                        pal.error,
                         Localizer::format(
                             "Connection_Error",
                             &[self
@@ -474,7 +566,7 @@ impl eframe::App for RustyEditorApp {
                                 .unwrap_or(&Localizer::get("Connection_UnknownError"))],
                         ),
                     ),
-                    _ => (Color32::GRAY, Localizer::get("Connection_Disconnected")),
+                    _ => (pal.muted, Localizer::get("Connection_Disconnected")),
                 };
                 let (dot_rect, _) =
                     ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
@@ -484,6 +576,8 @@ impl eframe::App for RustyEditorApp {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("⏭").clicked() {
+                        self.editing_screen = false;
+                        self.pinned_screen = None;
                         self.send_command(IpcCommand::NextScreen);
                     }
                     if ui
@@ -497,6 +591,8 @@ impl eframe::App for RustyEditorApp {
                         self.send_command(IpcCommand::TogglePause);
                     }
                     if ui.button("⏮").clicked() {
+                        self.editing_screen = false;
+                        self.pinned_screen = None;
                         self.send_command(IpcCommand::PrevScreen);
                     }
                 });
@@ -508,11 +604,11 @@ impl eframe::App for RustyEditorApp {
                 UpdateStatus::Available(rel) => {
                     ui.add_space(4.0);
                     egui::Frame::group(ui.style())
-                        .fill(Color32::from_rgb(24, 38, 52))
+                        .fill(pal.info_banner)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.colored_label(
-                                    Color32::from_rgb(100, 210, 255),
+                                    pal.info,
                                     Localizer::format("Updater_AvailableBanner", &[&rel.version]),
                                 );
                                 if ui.button(Localizer::get("Updater_UpdateNow")).clicked() {
@@ -551,7 +647,7 @@ impl eframe::App for RustyEditorApp {
                 } => {
                     ui.add_space(4.0);
                     egui::Frame::group(ui.style())
-                        .fill(Color32::from_rgb(24, 38, 52))
+                        .fill(pal.info_banner)
                         .show(ui, |ui| {
                             let dl_mb = format!("{:.1}", *downloaded_bytes as f64 / 1_048_576.0);
                             let tot_mb = format!("{:.1}", *total_bytes as f64 / 1_048_576.0);
@@ -579,7 +675,7 @@ impl eframe::App for RustyEditorApp {
                 UpdateStatus::Verifying { version } => {
                     ui.add_space(4.0);
                     egui::Frame::group(ui.style())
-                        .fill(Color32::from_rgb(24, 38, 52))
+                        .fill(pal.info_banner)
                         .show(ui, |ui| {
                             let key = if self.snapshot.release_signing_enforced {
                                 "Updater_VerifyingSigned"
@@ -592,7 +688,7 @@ impl eframe::App for RustyEditorApp {
                 UpdateStatus::LaunchingInstaller { version } => {
                     ui.add_space(4.0);
                     egui::Frame::group(ui.style())
-                        .fill(Color32::from_rgb(24, 48, 34))
+                        .fill(pal.success_banner)
                         .show(ui, |ui| {
                             ui.label(Localizer::format("Updater_Launching", &[version]));
                         });
@@ -600,11 +696,11 @@ impl eframe::App for RustyEditorApp {
                 UpdateStatus::Error(err) => {
                     ui.add_space(4.0);
                     egui::Frame::group(ui.style())
-                        .fill(Color32::from_rgb(56, 24, 24))
+                        .fill(pal.error_banner)
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
                                 ui.colored_label(
-                                    Color32::from_rgb(255, 130, 130),
+                                    pal.error_banner_text,
                                     Localizer::format("Updater_Error", &[err]),
                                 );
                                 if ui.button(Localizer::get("Updater_Retry")).clicked() {
@@ -623,7 +719,7 @@ impl eframe::App for RustyEditorApp {
             if !self.snapshot.pawnio_installed || !self.snapshot.is_admin {
                 ui.add_space(4.0);
                 egui::Frame::group(ui.style())
-                    .fill(Color32::from_rgb(45, 32, 22))
+                    .fill(pal.warning_banner)
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             if !self.snapshot.pawnio_installed {
@@ -697,7 +793,7 @@ impl eframe::App for RustyEditorApp {
                 ui.horizontal(|ui| {
                     egui::Frame::group(ui.style())
                         .fill(Color32::BLACK)
-                        .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(255, 90, 31)))
+                        .stroke(egui::Stroke::new(1.5_f32, pal.accent))
                         .show(ui, |ui| {
                             let sz = egui::vec2(
                                 self.snapshot.oled_width as f32 * 2.5,
@@ -708,12 +804,29 @@ impl eframe::App for RustyEditorApp {
                     ui.vertical(|ui| {
                         ui.label(RichText::new(&self.snapshot.active_screen_name).strong());
                         let sec_unit = Localizer::get("Unit_Seconds");
-                        ui.label(format!(
-                            "{} | {:.0}{sec_unit}",
-                            self.snapshot.device_display_name, self.snapshot.seconds_remaining
-                        ));
+                        let timing = if self.pinned_screen.is_some() {
+                            Localizer::get("Status_Pinned")
+                        } else {
+                            format!("{:.0}{sec_unit}", self.snapshot.seconds_remaining)
+                        };
+                        ui.label(format!("{} | {timing}", self.snapshot.device_display_name));
+                        if let Some(error) = &self.snapshot.config_save_error {
+                            ui.colored_label(pal.error, Localizer::format("Save_Error", &[error]));
+                        }
+                        if self
+                            .status_toast
+                            .as_ref()
+                            .is_some_and(|t| Instant::now() >= t.until)
+                        {
+                            self.status_toast = None;
+                        }
                         if let Some(toast) = &self.status_toast {
-                            ui.colored_label(Color32::from_rgb(76, 217, 130), toast);
+                            let color = if toast.is_error {
+                                pal.error
+                            } else {
+                                pal.success
+                            };
+                            ui.colored_label(color, &toast.text);
                         }
                     });
                 });
@@ -751,9 +864,25 @@ impl eframe::App for RustyEditorApp {
                     ActiveTab::Settings,
                     Localizer::get("Tab_Settings"),
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    undo_clicked = ui
+                        .add_enabled(
+                            !self.undo.is_empty(),
+                            egui::Button::new(format!("↩ {}", Localizer::get("Ui_Undo"))),
+                        )
+                        .on_hover_text(Localizer::get("Ui_UndoHint"))
+                        .clicked();
+                });
             });
             ui.add_space(4.0);
         });
+
+        // Text fields keep their own Ctrl+Z for what was typed.
+        let undo_key = !ctx.wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z));
+        if undo_clicked || undo_key {
+            self.undo_last_change();
+        }
 
         let mut cfg = self.cfg.clone();
         let peripherals = self.snapshot.peripherals.clone();
@@ -765,7 +894,14 @@ impl eframe::App for RustyEditorApp {
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                 ActiveTab::Screens => {
-                    self.render_screens_tab(ui, &mut cfg, &mut cfg_dirty);
+                    self.render_screens_tab(
+                        ui,
+                        &mut cfg,
+                        &all_sensors,
+                        &peripherals,
+                        &mut cfg_dirty,
+                    );
+                    self.editing_screen |= cfg_dirty;
                 }
                 ActiveTab::PillWidget => {
                     self.render_pill_tab(
@@ -793,10 +929,158 @@ impl eframe::App for RustyEditorApp {
         });
 
         if cfg_dirty {
-            self.cfg = cfg;
+            let before = std::mem::replace(&mut self.cfg, cfg);
             self.save_config(reset_pill_pos);
+            self.undo.record(&before, &self.cfg, gesture);
         }
+        self.sync_pinned_screen(ctx);
     }
+}
+
+/// Main switch of a tab: a slider with a label that can be clicked too.
+fn switch(ui: &mut egui::Ui, on: &mut bool, label: String) -> egui::Response {
+    ui.horizontal(|ui| {
+        let height = ui.spacing().interact_size.y;
+        let (rect, mut response) =
+            ui.allocate_exact_size(egui::vec2(height * 2.0, height), egui::Sense::click());
+        let text = ui.add(
+            egui::Label::new(RichText::new(label).strong())
+                .selectable(false)
+                .sense(egui::Sense::click()),
+        );
+        if response.clicked() || text.clicked() {
+            *on = !*on;
+            response.mark_changed();
+        }
+        let position = ui.ctx().animate_bool_responsive(response.id, *on);
+        let visuals = ui.style().interact_selectable(&response, *on);
+        let radius = rect.height() / 2.0;
+        let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), position);
+        ui.painter().rect(
+            rect,
+            radius,
+            visuals.bg_fill,
+            visuals.fg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().circle_filled(
+            egui::pos2(knob_x, rect.center().y),
+            radius * 0.6,
+            visuals.fg_stroke.color,
+        );
+        response
+    })
+    .inner
+}
+
+/// Lets the user choose the sensor or device of metrics that need one.
+/// A short explanation: quieter than the other texts, but readable in both themes.
+fn note(ui: &mut egui::Ui, text: String) -> egui::Response {
+    let color = Palette::of(ui.visuals()).muted;
+    ui.colored_label(color, text)
+}
+
+fn pick_theme(ui: &mut egui::Ui, label: &str, theme: &mut PillTheme) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(Localizer::get(label));
+        let mut changed = false;
+        for (value, name) in [
+            (PillTheme::DarkSteel, "Ui_ThemeDarkSteel"),
+            (PillTheme::Light, "Ui_ThemeLight"),
+            (PillTheme::AutoWindows, "Ui_ThemeAuto"),
+        ] {
+            changed |= ui
+                .selectable_value(theme, value, Localizer::get(name))
+                .changed();
+        }
+        changed
+    })
+    .inner
+}
+
+fn pick_slot_source(
+    ui: &mut egui::Ui,
+    slot_idx: usize,
+    slot: &mut WidgetSlotConfig,
+    all_sensors: &[SensorInfo],
+    peripherals: &[PeripheralState],
+) -> bool {
+    let needs = |m: MetricType| slot.primary_metric == m || slot.secondary_metric == m;
+    let (title, options): (String, Vec<(&str, String)>) = if needs(MetricType::CustomSensor) {
+        let name = |s: &SensorInfo| {
+            format!(
+                "{} · {} ({})",
+                s.hardware_name, s.sensor_name, s.sensor_type
+            )
+        };
+        (
+            Localizer::get("Slot_PickSensor"),
+            all_sensors
+                .iter()
+                .map(|s| (s.identifier.as_str(), name(s)))
+                .collect(),
+        )
+    } else if needs(MetricType::PeripheralBattery) {
+        (
+            Localizer::get("Slot_PickDevice"),
+            peripherals
+                .iter()
+                .map(|p| (p.id.as_str(), p.default_name.clone()))
+                .collect(),
+        )
+    } else {
+        return false;
+    };
+
+    let current = slot.custom_sensor_id.clone().unwrap_or_default();
+    let selected = options
+        .iter()
+        .find(|(id, _)| id.eq_ignore_ascii_case(&current))
+        .map(|(_, name)| name.clone())
+        .unwrap_or_else(|| {
+            if current.is_empty() {
+                "--".to_string()
+            } else {
+                current.clone()
+            }
+        });
+    let mut changed = false;
+    ui.label(title);
+    egui::ComboBox::from_id_salt(("source", slot_idx))
+        .width(ui.available_width().min(380.0))
+        .truncate()
+        .selected_text(selected)
+        .show_ui(ui, |ui| {
+            for (id, name) in &options {
+                if ui.selectable_label(*id == current, name).clicked() {
+                    slot.custom_sensor_id = Some((*id).to_string());
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
+/// Combo box for an optional device name, where `None` means automatic.
+fn pick_optional(
+    ui: &mut egui::Ui,
+    label: String,
+    auto_text: String,
+    options: &[String],
+    value: &mut Option<String>,
+) -> bool {
+    let mut changed = false;
+    egui::ComboBox::from_label(label)
+        .selected_text(value.clone().unwrap_or_else(|| auto_text.clone()))
+        .show_ui(ui, |ui| {
+            changed |= ui.selectable_value(value, None, auto_text).changed();
+            for option in options {
+                changed |= ui
+                    .selectable_value(value, Some(option.clone()), option)
+                    .changed();
+            }
+        });
+    changed
 }
 
 fn unpack_oled_bitmap_to_rgba(width: usize, height: usize, packed: &[u8]) -> Vec<u8> {
@@ -816,7 +1100,163 @@ fn unpack_oled_bitmap_to_rgba(width: usize, height: usize, packed: &[u8]) -> Vec
 }
 
 impl RustyEditorApp {
-    fn render_screens_tab(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig, dirty: &mut bool) {
+    /// Choosing, saving, renaming and deleting presets. Undo covers all of it.
+    fn render_preset_row(&mut self, ui: &mut egui::Ui, cfg: &mut AppConfig, dirty: &mut bool) {
+        ui.horizontal(|ui| {
+            ui.label(Localizer::get("Preset_Label"))
+                .on_hover_text(Localizer::get("Preset_Hint"));
+            let modified = cfg.is_active_preset_modified();
+            let selected = match &cfg.active_preset {
+                Some(name) if modified => Localizer::format("Preset_Modified", &[name]),
+                Some(name) => name.clone(),
+                None => Localizer::get("Preset_None"),
+            };
+            let mut chosen = None;
+            egui::ComboBox::from_id_salt("preset")
+                .width(180.0)
+                .truncate()
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    if !cfg.presets.is_empty() {
+                        note(ui, Localizer::get("Preset_Own"));
+                    }
+                    for preset in &cfg.presets {
+                        let active = cfg.active_preset.as_ref() == Some(&preset.name);
+                        if ui.selectable_label(active, &preset.name).clicked() {
+                            chosen = Some(preset.name.clone());
+                        }
+                    }
+                    note(ui, Localizer::get("Preset_BuiltIn"));
+                    for (key, create) in [
+                        (
+                            "Ui_PresetDefault",
+                            (|| ConfigPresets::create_default().screens) as fn() -> _,
+                        ),
+                        (
+                            "Ui_PresetGrid",
+                            ConfigPresets::create_telemetry_grid_preset_screens,
+                        ),
+                    ] {
+                        if ui.selectable_label(false, Localizer::get(key)).clicked() {
+                            cfg.screens = create();
+                            cfg.active_preset = None;
+                            self.selected_screen_idx = 0;
+                            self.notify(Localizer::get("Toast_ScreensReplaced"));
+                            *dirty = true;
+                        }
+                    }
+                });
+            if let Some(name) = chosen
+                && cfg.apply_preset(&name)
+            {
+                self.selected_screen_idx = 0;
+                self.notify(Localizer::format("Toast_PresetApplied", &[&name]));
+                *dirty = true;
+            }
+
+            if let Some(edit) = self.preset_name.take() {
+                self.render_preset_name(ui, edit, cfg, dirty);
+                return;
+            }
+            let full = cfg.presets.len() >= AppConfig::MAX_PRESETS;
+            if ui
+                .add_enabled(!full, egui::Button::new(Localizer::get("Preset_SaveAs")))
+                .on_hover_text(Localizer::get("Preset_Hint"))
+                .on_disabled_hover_text(Localizer::format(
+                    "Preset_Limit",
+                    &[&AppConfig::MAX_PRESETS.to_string()],
+                ))
+                .clicked()
+            {
+                self.preset_name = Some(PresetName {
+                    text: String::new(),
+                    renames_active: false,
+                });
+            }
+            let Some(active) = cfg.active_preset.clone() else {
+                return;
+            };
+            if ui
+                .add_enabled(modified, egui::Button::new(Localizer::get("Preset_Update")))
+                .on_hover_text(Localizer::get("Preset_UpdateHint"))
+                .clicked()
+                && cfg.save_preset(&active)
+            {
+                self.notify(Localizer::format("Toast_PresetSaved", &[&active]));
+                *dirty = true;
+            }
+            if ui.button(Localizer::get("Preset_Rename")).clicked() {
+                self.preset_name = Some(PresetName {
+                    text: active.clone(),
+                    renames_active: true,
+                });
+            }
+            if ui.button(Localizer::get("Preset_Delete")).clicked() {
+                cfg.delete_active_preset();
+                self.notify(Localizer::format("Toast_PresetDeleted", &[&active]));
+                *dirty = true;
+            }
+        });
+    }
+
+    fn render_preset_name(
+        &mut self,
+        ui: &mut egui::Ui,
+        mut edit: PresetName,
+        cfg: &mut AppConfig,
+        dirty: &mut bool,
+    ) {
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut edit.text)
+                .id_salt("preset_name")
+                .hint_text(Localizer::get("Preset_NameHint"))
+                .char_limit(40)
+                .desired_width(180.0),
+        );
+        let confirmed = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let cancelled = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if !field.has_focus() && !field.lost_focus() && edit.text.is_empty() {
+            field.request_focus();
+        }
+
+        let name = edit.text.trim().to_string();
+        let taken = cfg.preset(&name).is_some_and(|p| {
+            !edit.renames_active || cfg.active_preset.as_deref() != Some(p.name.as_str())
+        });
+        let valid = !name.is_empty() && !taken;
+        let save = ui
+            .add_enabled(valid, egui::Button::new(Localizer::get("Preset_Save")))
+            .clicked();
+        let cancel = ui.button(Localizer::get("Preset_Cancel")).clicked();
+        if taken {
+            note(ui, Localizer::get("Preset_NameTaken"));
+        }
+        if cancel || cancelled {
+            return;
+        }
+        if valid && (save || confirmed) {
+            let done = if edit.renames_active {
+                cfg.rename_active_preset(&name)
+            } else {
+                cfg.save_preset(&name)
+            };
+            if done {
+                self.notify(Localizer::format("Toast_PresetSaved", &[&name]));
+                *dirty = true;
+            }
+            return;
+        }
+        self.preset_name = Some(edit);
+    }
+
+    fn render_screens_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        cfg: &mut AppConfig,
+        all_sensors: &[SensorInfo],
+        peripherals: &[PeripheralState],
+        dirty: &mut bool,
+    ) {
         ui.horizontal(|ui| {
             if ui.button(Localizer::get("Ui_AddScreen")).clicked() {
                 cfg.screens.push(ScreenConfig {
@@ -835,21 +1275,15 @@ impl RustyEditorApp {
                 *dirty = true;
             }
             if ui
-                .button(Localizer::get("Ui_AddPeripheralsScreen"))
+                .add_enabled(
+                    cfg.peripherals.enabled,
+                    egui::Button::new(Localizer::get("Ui_AddPeripheralsScreen")),
+                )
+                .on_disabled_hover_text(Localizer::get("Screens_PeripheralsOff"))
                 .clicked()
             {
                 cfg.screens.push(ConfigPresets::create_peripherals_screen());
                 self.selected_screen_idx = cfg.screens.len() - 1;
-                *dirty = true;
-            }
-            if ui.button(Localizer::get("Ui_PresetDefault")).clicked() {
-                cfg.screens = ConfigPresets::create_default().screens;
-                self.selected_screen_idx = 0;
-                *dirty = true;
-            }
-            if ui.button(Localizer::get("Ui_PresetGrid")).clicked() {
-                cfg.screens = ConfigPresets::create_telemetry_grid_preset_screens();
-                self.selected_screen_idx = 0;
                 *dirty = true;
             }
             if ui.button(Localizer::get("Ui_ExportJson")).clicked()
@@ -857,25 +1291,48 @@ impl RustyEditorApp {
                     .add_filter("JSON", &["json"])
                     .set_file_name("rusty-engine-config.json")
                     .save_file()
-                && self.config_service.export_to(cfg, &path).is_ok()
             {
-                self.status_toast = Some(Localizer::get("Toast_ConfigExported"));
+                match self.config_service.export_to(&cfg.without_presets(), &path) {
+                    Ok(()) => self.notify(Localizer::get("Toast_ConfigExported")),
+                    Err(e) => self
+                        .notify_error(Localizer::format("Dialog_ExportFailed", &[&e.to_string()])),
+                }
             }
             if ui.button(Localizer::get("Ui_ImportJson")).clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("JSON", &["json"])
                     .pick_file()
-                && let Ok(imported) = self.config_service.import_from(&path)
             {
-                Localizer::set_language_opt(imported.language.as_deref());
-                *cfg = imported;
-                self.selected_screen_idx = 0;
-                *dirty = true;
-                self.status_toast = Some(Localizer::get("Toast_ConfigImported"));
+                match self.config_service.import_from(&path) {
+                    Ok(imported) => {
+                        Localizer::set_language_opt(imported.language.as_deref());
+                        *cfg = imported.adopt_import(cfg);
+                        self.selected_screen_idx = 0;
+                        *dirty = true;
+                        self.notify(Localizer::get("Toast_ConfigImported"));
+                    }
+                    Err(e) => {
+                        self.notify_error(Localizer::format("Dialog_ImportFailed", &[&e]));
+                    }
+                }
             }
         });
+        self.render_preset_row(ui, cfg, dirty);
+        if cfg.render_mode == OledRenderMode::TextFallback {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(Localizer::get("Preview_TextModeHint"));
+                if ui
+                    .button(Localizer::get("Preview_EnableGraphics"))
+                    .clicked()
+                {
+                    cfg.render_mode = OledRenderMode::Bitmap;
+                    *dirty = true;
+                }
+            });
+        }
 
         ui.separator();
+        let wireless_off = !cfg.peripherals.enabled;
         ui.columns(2, |cols| {
             cols[0].heading(Localizer::get("Ui_Screens"));
             let mut remove_idx = None;
@@ -885,12 +1342,19 @@ impl RustyEditorApp {
                     if ui.checkbox(&mut sc.enabled, "").changed() {
                         *dirty = true;
                     }
+                    // A long name must leave room for the buttons and the note after it.
+                    let name = egui::WidgetText::from(&sc.name).into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Truncate),
+                        (ui.available_width() - 190.0).max(60.0),
+                        egui::TextStyle::Button,
+                    );
                     if ui
-                        .selectable_label(self.selected_screen_idx == idx, &sc.name)
+                        .selectable_label(self.selected_screen_idx == idx, name)
                         .clicked()
                     {
                         self.selected_screen_idx = idx;
-                        self.send_command(IpcCommand::SelectScreen(sc.id.clone()));
+                        self.editing_screen = true;
                     }
                     if ui.small_button(Localizer::get("Ui_Duplicate")).clicked() {
                         dup_idx = Some(idx);
@@ -898,23 +1362,39 @@ impl RustyEditorApp {
                     if ui.small_button("X").clicked() {
                         remove_idx = Some(idx);
                     }
+                    if wireless_off && sc.enabled && sc.is_peripherals_only() {
+                        note(ui, Localizer::get("Screens_Hidden"))
+                            .on_hover_text(Localizer::get("Screens_PeripheralsOff"));
+                    }
                 });
             }
             if let Some(i) = dup_idx {
                 let cloned = cfg.screens[i].duplicate();
                 cfg.screens.insert(i + 1, cloned);
+                self.selected_screen_idx = i + 1;
                 *dirty = true;
             }
             if let Some(i) = remove_idx
                 && cfg.screens.len() > 1
             {
                 cfg.screens.remove(i);
+                if i < self.selected_screen_idx {
+                    self.selected_screen_idx -= 1;
+                }
                 self.selected_screen_idx = self.selected_screen_idx.min(cfg.screens.len() - 1);
+                self.notify(Localizer::get("Toast_ScreenRemoved"));
                 *dirty = true;
             }
 
             if let Some(screen) = cfg.screens.get_mut(self.selected_screen_idx) {
                 cols[1].heading(Localizer::get("Ui_ScreenEditor"));
+                *dirty |= switch(
+                    &mut cols[1],
+                    &mut cfg.pin_edited_screen,
+                    Localizer::get("Ui_PinEdited"),
+                )
+                .on_hover_text(Localizer::get("Ui_PinEditedHint"))
+                .changed();
                 cols[1].horizontal(|ui| {
                     ui.label(Localizer::get("Ui_Name"));
                     if ui.text_edit_singleline(&mut screen.name).changed() {
@@ -925,7 +1405,10 @@ impl RustyEditorApp {
                 cols[1].horizontal(|ui| {
                     ui.label(Localizer::get("Ui_DurationSeconds"));
                     if ui
-                        .add(egui::Slider::new(&mut screen.duration_seconds, 1..=60))
+                        .add_enabled(
+                            !cfg.use_global_screen_duration,
+                            egui::Slider::new(&mut screen.duration_seconds, 1..=60),
+                        )
                         .changed()
                     {
                         *dirty = true;
@@ -956,13 +1439,22 @@ impl RustyEditorApp {
                     });
                 cols[1].horizontal(|ui| {
                     if ui
-                        .checkbox(&mut screen.show_icons, Localizer::get("Ui_Icons"))
+                        .add_enabled(
+                            screen.layout.has_icons(),
+                            egui::Checkbox::new(&mut screen.show_icons, Localizer::get("Ui_Icons")),
+                        )
                         .changed()
                     {
                         *dirty = true;
                     }
                     if ui
-                        .checkbox(&mut screen.show_dividers, Localizer::get("Ui_Dividers"))
+                        .add_enabled(
+                            screen.layout.has_dividers(),
+                            egui::Checkbox::new(
+                                &mut screen.show_dividers,
+                                Localizer::get("Ui_Dividers"),
+                            ),
+                        )
                         .changed()
                     {
                         *dirty = true;
@@ -977,87 +1469,188 @@ impl RustyEditorApp {
 
                 let req = MetricCatalog::required_slot_count(screen.layout);
                 while screen.slots.len() < req {
-                    screen.slots.push(WidgetSlotConfig {
-                        primary_metric: MetricType::None,
-                        ..Default::default()
-                    });
+                    screen.slots.push(WidgetSlotConfig::unused());
                 }
 
+                let is_laptop = self.snapshot.is_laptop;
+                let is_offered = |m: MetricType| {
+                    !(wireless_off && m.is_peripheral())
+                        && (is_laptop || m != MetricType::BatteryPercent)
+                };
                 for (s_idx, slot) in screen.slots.iter_mut().take(req).enumerate() {
                     cols[1].separator();
                     let slot_idx_str = (s_idx + 1).to_string();
-                    cols[1].label(
-                        RichText::new(Localizer::format("Screen_SlotHeader", &[&slot_idx_str]))
-                            .strong(),
-                    );
+                    *dirty |= switch(
+                        &mut cols[1],
+                        &mut slot.enabled,
+                        Localizer::format("Screen_SlotHeader", &[&slot_idx_str]),
+                    )
+                    .changed();
+                    if !slot.enabled {
+                        continue;
+                    }
+                    let before = slot.primary_metric;
                     egui::ComboBox::from_id_salt(("prim", s_idx))
-                        .selected_text(MetricCatalog::get(slot.primary_metric).display_name())
+                        .selected_text(MetricCatalog::get(before).display_name())
                         .show_ui(&mut cols[1], |ui| {
                             for m in MetricCatalog::ALL {
-                                if ui
-                                    .selectable_value(
-                                        &mut slot.primary_metric,
-                                        m.metric_type,
-                                        m.display_name(),
-                                    )
-                                    .changed()
+                                let current = slot.primary_metric == m.metric_type;
+                                if !is_offered(m.metric_type) && !current {
+                                    continue;
+                                }
+                                if ui.selectable_label(current, m.display_name()).clicked()
+                                    && !current
                                 {
+                                    slot.set_primary_metric(m.metric_type);
                                     *dirty = true;
                                 }
                             }
                         });
-                    egui::ComboBox::from_id_salt(("sec", s_idx))
-                        .selected_text(MetricCatalog::get(slot.secondary_metric).display_name())
-                        .show_ui(&mut cols[1], |ui| {
-                            for m in MetricCatalog::ALL {
-                                if ui
-                                    .selectable_value(
-                                        &mut slot.secondary_metric,
-                                        m.metric_type,
-                                        m.display_name(),
-                                    )
-                                    .changed()
-                                {
-                                    *dirty = true;
+                    // Only the options that change something for this metric and layout follow.
+                    if slot.primary_metric == MetricType::None {
+                        continue;
+                    }
+                    // Other custom sensors than a load have no percentage.
+                    let is_load = slot.primary_metric != MetricType::CustomSensor
+                        || all_sensors
+                            .iter()
+                            .find(|s| Some(&s.identifier) == slot.custom_sensor_id.as_ref())
+                            .is_none_or(|s| {
+                                ["Load", "Level", "Control"].contains(&s.sensor_type.as_str())
+                            });
+                    let has_bar_option = is_load && slot.can_choose_bar(screen.layout);
+                    let is_graph = screen.layout == LayoutTemplate::Sparkline;
+                    let has_graph = is_graph && !slot.primary_metric.is_clock();
+                    let shows_secondary = slot.shows_secondary(screen.layout)
+                        || (screen.layout == LayoutTemplate::HeroSingle && !is_load);
+                    let goes = slot
+                        .primary_metric
+                        .goes_with(slot.secondary_metric, screen.layout);
+                    let secondary = if shows_secondary && goes {
+                        slot.secondary_metric
+                    } else {
+                        MetricType::None
+                    };
+                    if shows_secondary {
+                        egui::ComboBox::from_id_salt(("sec", s_idx))
+                            .selected_text(MetricCatalog::get(secondary).display_name())
+                            .show_ui(&mut cols[1], |ui| {
+                                for m in MetricCatalog::ALL {
+                                    let metric = m.metric_type;
+                                    if !slot.primary_metric.goes_with(metric, screen.layout)
+                                        || !(is_offered(metric) || slot.secondary_metric == metric)
+                                    {
+                                        continue;
+                                    }
+                                    *dirty |= ui
+                                        .selectable_value(
+                                            &mut slot.secondary_metric,
+                                            m.metric_type,
+                                            m.display_name(),
+                                        )
+                                        .changed();
                                 }
-                            }
-                        });
+                            });
+                    }
+                    if wireless_off {
+                        let used = [slot.primary_metric, secondary];
+                        if used.iter().any(|m| m.is_peripheral()) {
+                            note(&mut cols[1], Localizer::get("Slot_PeripheralsOff"));
+                        }
+                        if !used
+                            .iter()
+                            .any(|m| *m != MetricType::None && !m.is_peripheral())
+                        {
+                            continue;
+                        }
+                    }
+                    let without_reading: Vec<_> = [slot.primary_metric, secondary]
+                        .into_iter()
+                        .filter(|m| self.snapshot.missing_metrics.contains(m))
+                        .filter(|m| !(wireless_off && m.is_peripheral()))
+                        .map(|m| MetricCatalog::get(m).display_name())
+                        .collect();
+                    if !without_reading.is_empty() {
+                        note(
+                            &mut cols[1],
+                            Localizer::format("Slot_NoReading", &[&without_reading.join(", ")]),
+                        );
+                    }
+                    let needs_source =
+                        |m: MetricType| m.needs_source() && !(wireless_off && m.is_peripheral());
+                    if needs_source(slot.primary_metric) || needs_source(secondary) {
+                        *dirty |=
+                            pick_slot_source(&mut cols[1], s_idx, slot, all_sensors, peripherals);
+                    }
+                    if is_graph && !has_graph {
+                        note(&mut cols[1], Localizer::get("Slot_NoGraph"));
+                    }
+                    let decimals = [slot.primary_metric, secondary]
+                        .into_iter()
+                        .filter_map(MetricType::decimals)
+                        .reduce(|a, b| *a.start().min(b.start())..=*a.end().max(b.end()));
                     cols[1].horizontal(|ui| {
+                        ui.label(Localizer::get("Slot_Label"));
+                        let mut label = slot.custom_label.clone().unwrap_or_default();
                         if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut label)
+                                    .char_limit(screen.layout.label_chars())
+                                    .desired_width(80.0),
+                            )
+                            .changed()
+                        {
+                            slot.custom_label = (!label.trim().is_empty()).then_some(label);
+                            *dirty = true;
+                        }
+                        if let Some(decimals) = decimals {
+                            ui.label(Localizer::get("Slot_Decimals"));
+                            let current = slot.decimal_places.max(*decimals.start());
+                            for digits in decimals {
+                                if ui
+                                    .selectable_label(current == digits, digits.to_string())
+                                    .clicked()
+                                    && current != digits
+                                {
+                                    slot.decimal_places = digits;
+                                    *dirty = true;
+                                }
+                            }
+                        }
+                    });
+                    if has_bar_option {
+                        *dirty |= cols[1]
                             .checkbox(
                                 &mut slot.show_progress_bar,
                                 Localizer::get("Ui_ProgressBar"),
                             )
-                            .changed()
-                        {
-                            *dirty = true;
-                        }
-                        if screen.layout == LayoutTemplate::Sparkline {
-                            egui::ComboBox::from_id_salt(("spark", s_idx))
-                                .selected_text(Localizer::get(&format!(
-                                    "SparklineStyle_{:?}",
-                                    slot.sparkline_style
-                                )))
-                                .show_ui(ui, |ui| {
-                                    for st in [
-                                        SparklineStyle::FilledArea,
-                                        SparklineStyle::Line,
-                                        SparklineStyle::Bars,
-                                    ] {
-                                        if ui
-                                            .selectable_value(
-                                                &mut slot.sparkline_style,
-                                                st,
-                                                Localizer::get(&format!("SparklineStyle_{st:?}")),
-                                            )
-                                            .changed()
-                                        {
-                                            *dirty = true;
-                                        }
+                            .changed();
+                    }
+                    if has_graph {
+                        egui::ComboBox::from_id_salt(("spark", s_idx))
+                            .selected_text(Localizer::get(&format!(
+                                "SparklineStyle_{:?}",
+                                slot.sparkline_style
+                            )))
+                            .show_ui(&mut cols[1], |ui| {
+                                for st in [
+                                    SparklineStyle::FilledArea,
+                                    SparklineStyle::Line,
+                                    SparklineStyle::Bars,
+                                ] {
+                                    if ui
+                                        .selectable_value(
+                                            &mut slot.sparkline_style,
+                                            st,
+                                            Localizer::get(&format!("SparklineStyle_{st:?}")),
+                                        )
+                                        .changed()
+                                    {
+                                        *dirty = true;
                                     }
-                                });
-                        }
-                    });
+                                }
+                            });
+                    }
                 }
             }
         });
@@ -1073,6 +1666,16 @@ impl RustyEditorApp {
         reset_pill_pos: &mut bool,
     ) {
         ui.heading(Localizer::get("Pill_Title"));
+        ui.add_space(6.0);
+        let wireless_on = cfg.peripherals.enabled;
+        ui.add_enabled_ui(wireless_on, |ui| {
+            *dirty |= switch(
+                ui,
+                &mut cfg.pill_widget.enabled,
+                Localizer::get("Pill_Enable"),
+            )
+            .changed();
+        });
         ui.add_space(6.0);
 
         // Live preview of the Floating Pill Widget directly inside the editor!
@@ -1097,13 +1700,18 @@ impl RustyEditorApp {
                 tex.id(),
                 egui::vec2(preview.width as f32, preview.height as f32),
             ));
+            if !cfg.peripherals.enabled {
+                ui.label(Localizer::get("Pill_PeripheralsOff"));
+            } else if preview.segments.is_empty() {
+                ui.label(Localizer::get("Pill_NoDevices"));
+            }
         });
 
         ui.add_space(8.0);
         let p = &mut cfg.pill_widget;
-        *dirty |= ui
-            .checkbox(&mut p.enabled, Localizer::get("Pill_Enable"))
-            .changed();
+        if !p.enabled || !wireless_on {
+            ui.disable();
+        }
         *dirty |= ui
             .checkbox(&mut p.always_on_top, Localizer::get("Pill_AlwaysOnTop"))
             .changed();
@@ -1117,9 +1725,12 @@ impl RustyEditorApp {
             .checkbox(&mut p.show_dpi, Localizer::get("Pill_ShowDpi"))
             .changed();
         *dirty |= ui
-            .checkbox(
-                &mut p.show_polling_rate,
-                Localizer::get("Pill_ShowPollingRate"),
+            .add_enabled(
+                p.show_dpi,
+                egui::Checkbox::new(
+                    &mut p.show_polling_rate,
+                    Localizer::get("Pill_ShowPollingRate"),
+                ),
             )
             .changed();
         *dirty |= ui
@@ -1129,9 +1740,12 @@ impl RustyEditorApp {
             .checkbox(&mut p.dim_asleep, Localizer::get("Pill_DimAsleep"))
             .changed();
         *dirty |= ui
-            .checkbox(
-                &mut p.flash_on_dpi_change,
-                Localizer::get("Pill_FlashOnDpi"),
+            .add_enabled(
+                p.show_dpi,
+                egui::Checkbox::new(
+                    &mut p.flash_on_dpi_change,
+                    Localizer::get("Pill_FlashOnDpi"),
+                ),
             )
             .changed();
 
@@ -1161,30 +1775,7 @@ impl RustyEditorApp {
                 .changed();
         });
 
-        ui.horizontal(|ui| {
-            ui.label(Localizer::get("Ui_Theme"));
-            *dirty |= ui
-                .selectable_value(
-                    &mut p.theme,
-                    PillTheme::DarkSteel,
-                    Localizer::get("Ui_ThemeDarkSteel"),
-                )
-                .changed();
-            *dirty |= ui
-                .selectable_value(
-                    &mut p.theme,
-                    PillTheme::Light,
-                    Localizer::get("Ui_ThemeLight"),
-                )
-                .changed();
-            *dirty |= ui
-                .selectable_value(
-                    &mut p.theme,
-                    PillTheme::AutoWindows,
-                    Localizer::get("Ui_ThemeAuto"),
-                )
-                .changed();
-        });
+        *dirty |= pick_theme(ui, "Pill_Theme", &mut p.theme);
 
         if ui.button(Localizer::get("Pill_ResetPosition")).clicked() {
             p.pos_x = None;
@@ -1202,6 +1793,18 @@ impl RustyEditorApp {
         dirty: &mut bool,
     ) {
         ui.heading(Localizer::get("Peripherals_Title"));
+        ui.add_space(6.0);
+        *dirty |= switch(
+            ui,
+            &mut cfg.peripherals.enabled,
+            Localizer::get("Peripherals_Enable"),
+        )
+        .changed();
+        ui.label(Localizer::get("Peripherals_Hint"));
+        ui.add_space(6.0);
+        if !cfg.peripherals.enabled {
+            ui.disable();
+        }
         ui.horizontal(|ui| {
             *dirty |= ui
                 .checkbox(
@@ -1242,6 +1845,9 @@ impl RustyEditorApp {
             self.send_command(IpcCommand::GetDiagnosticReport);
         }
 
+        if !cfg.peripherals.enabled {
+            return;
+        }
         ui.separator();
         if peripherals.is_empty() {
             ui.label(Localizer::get("Peripherals_NoneDetected"));
@@ -1335,43 +1941,48 @@ impl RustyEditorApp {
                 Localizer::get("Alerts_Enable"),
             )
             .changed();
-        *dirty |= ui
-            .add(
-                egui::Slider::new(
-                    &mut cfg.temperature_alert.cpu_temp_threshold_c,
-                    40.0..=115.0,
+        let unit = cfg.temperature_unit;
+        let alert = &mut cfg.temperature_alert;
+        for (threshold_c, label) in [
+            (&mut alert.cpu_temp_threshold_c, "Alerts_CpuThreshold"),
+            (&mut alert.gpu_temp_threshold_c, "Alerts_GpuThreshold"),
+        ] {
+            let mut shown = unit.from_celsius(*threshold_c);
+            let range = unit.from_celsius(40.0)..=unit.from_celsius(115.0);
+            if ui
+                .add_enabled(
+                    alert.enabled,
+                    egui::Slider::new(&mut shown, range)
+                        .step_by(1.0)
+                        .text(Localizer::format(label, &[unit.symbol()])),
                 )
-                .text(Localizer::get("Alerts_CpuThreshold")),
-            )
-            .changed();
-        *dirty |= ui
-            .add(
-                egui::Slider::new(
-                    &mut cfg.temperature_alert.gpu_temp_threshold_c,
-                    40.0..=115.0,
-                )
-                .text(Localizer::get("Alerts_GpuThreshold")),
-            )
-            .changed();
-        *dirty |= ui
-            .checkbox(
-                &mut cfg.temperature_alert.flash_invert,
-                Localizer::get("Alerts_Flash"),
-            )
-            .changed();
-        *dirty |= ui
-            .checkbox(
+                .changed()
+            {
+                *threshold_c = unit.to_celsius(shown);
+                *dirty = true;
+            }
+        }
+        // Both kinds of alerts are drawn in the same way.
+        let any_alert =
+            cfg.temperature_alert.enabled || (cfg.battery_alert.enabled && cfg.peripherals.enabled);
+        for (value, label) in [
+            (&mut cfg.temperature_alert.flash_invert, "Alerts_Flash"),
+            (
                 &mut cfg.temperature_alert.override_active_screen,
-                Localizer::get("Alerts_Override"),
-            )
-            .changed();
+                "Alerts_Override",
+            ),
+        ] {
+            *dirty |= ui
+                .add_enabled(any_alert, egui::Checkbox::new(value, Localizer::get(label)))
+                .changed();
+        }
 
-        let cpu_str = cpu_temp_c
-            .map(|t| format!("{t:.1}°C"))
-            .unwrap_or_else(|| "--".to_string());
-        let gpu_str = gpu_temp_c
-            .map(|t| format!("{t:.1}°C"))
-            .unwrap_or_else(|| "--".to_string());
+        let show = |temp_c: Option<f32>| {
+            temp_c
+                .map(|t| format!("{:.1}{}", unit.from_celsius(f64::from(t)), unit.symbol()))
+                .unwrap_or_else(|| "--".to_string())
+        };
+        let (cpu_str, gpu_str) = (show(cpu_temp_c), show(gpu_temp_c));
         ui.label(format!("CPU: {cpu_str} | GPU: {gpu_str}"));
 
         if ui.button(Localizer::get("Alerts_Test")).clicked() {
@@ -1380,6 +1991,10 @@ impl RustyEditorApp {
 
         ui.separator();
         ui.heading(Localizer::get("Alerts_BatterySection"));
+        if !cfg.peripherals.enabled {
+            ui.label(Localizer::get("Alerts_PeripheralsOff"));
+            ui.disable();
+        }
         *dirty |= ui
             .checkbox(
                 &mut cfg.battery_alert.enabled,
@@ -1387,18 +2002,15 @@ impl RustyEditorApp {
             )
             .changed();
         *dirty |= ui
-            .add(
+            .add_enabled(
+                cfg.battery_alert.enabled,
                 egui::Slider::new(&mut cfg.battery_alert.default_threshold_percent, 5..=40)
                     .text(Localizer::get("Alerts_BatteryThreshold")),
             )
             .changed();
     }
 
-    fn render_sensors_tab(
-        &mut self,
-        ui: &mut egui::Ui,
-        all_sensors: &[rusty_engine_core::models::SensorInfo],
-    ) {
+    fn render_sensors_tab(&mut self, ui: &mut egui::Ui, all_sensors: &[SensorInfo]) {
         ui.horizontal(|ui| {
             ui.label(Localizer::get("Ui_Filter"));
             ui.text_edit_singleline(&mut self.sensor_filter);
@@ -1433,8 +2045,7 @@ impl RustyEditorApp {
                     ui.label(val_str);
                     if ui.small_button(&s.identifier).clicked() {
                         ui.ctx().copy_text(s.identifier.clone());
-                        self.status_toast =
-                            Some(Localizer::format("Toast_Copied", &[&s.identifier]));
+                        self.notify(Localizer::format("Toast_Copied", &[&s.identifier]));
                     }
                     ui.end_row();
                 }
@@ -1449,7 +2060,7 @@ impl RustyEditorApp {
         dirty: &mut bool,
     ) {
         let active_lang = AppLanguage::resolve(cfg.language.as_deref());
-        egui::ComboBox::from_label("Language / Język / Мова")
+        egui::ComboBox::from_label("Language / Jazyk / Sprache / Język / Мова")
             .selected_text(active_lang.native_name())
             .show_ui(ui, |ui| {
                 for lang in AppLanguage::ALL {
@@ -1464,6 +2075,8 @@ impl RustyEditorApp {
                     }
                 }
             });
+
+        *dirty |= pick_theme(ui, "Ui_AppTheme", &mut cfg.app_theme);
 
         egui::ComboBox::from_label(Localizer::get("Ui_OledProfile"))
             .selected_text(OledDeviceSpec::from_profile(cfg.device_profile).display_name)
@@ -1509,7 +2122,8 @@ impl RustyEditorApp {
             )
             .changed();
         *dirty |= ui
-            .add(
+            .add_enabled(
+                cfg.enable_pixel_shift,
                 egui::Slider::new(&mut cfg.pixel_shift_interval_minutes, 1..=60)
                     .text(Localizer::get("Ui_PixelShift")),
             )
@@ -1544,33 +2158,42 @@ impl RustyEditorApp {
         });
 
         if !gpu_devices.is_empty() {
-            egui::ComboBox::from_label("GPU")
-                .selected_text(
-                    cfg.selected_gpu_name
-                        .clone()
-                        .unwrap_or_else(|| Localizer::get("Ui_GpuAutoDiscrete")),
+            *dirty |= pick_optional(
+                ui,
+                Localizer::get("Settings_Gpu"),
+                Localizer::get("Ui_GpuAutoDiscrete"),
+                gpu_devices,
+                &mut cfg.selected_gpu_name,
+            );
+        }
+        *dirty |= pick_optional(
+            ui,
+            Localizer::get("Settings_NetworkInterface"),
+            Localizer::get("Ui_Auto"),
+            &self.snapshot.network_interfaces,
+            &mut cfg.selected_network_interface,
+        );
+        *dirty |= pick_optional(
+            ui,
+            Localizer::get("Settings_Drive"),
+            Localizer::get("Ui_Auto"),
+            &self.snapshot.storage_drives,
+            &mut cfg.selected_storage_drive,
+        );
+
+        *dirty |= ui
+            .checkbox(
+                &mut cfg.use_global_screen_duration,
+                Localizer::get("Settings_UseGlobalDuration"),
+            )
+            .changed();
+        if cfg.use_global_screen_duration {
+            *dirty |= ui
+                .add(
+                    egui::Slider::new(&mut cfg.global_screen_duration_seconds, 1..=60)
+                        .text(Localizer::get("Ui_DurationSeconds")),
                 )
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(
-                            cfg.selected_gpu_name.is_none(),
-                            Localizer::get("Ui_Auto"),
-                        )
-                        .clicked()
-                    {
-                        cfg.selected_gpu_name = None;
-                        *dirty = true;
-                    }
-                    for g in gpu_devices {
-                        if ui
-                            .selectable_label(cfg.selected_gpu_name.as_deref() == Some(g), g)
-                            .clicked()
-                        {
-                            cfg.selected_gpu_name = Some(g.clone());
-                            *dirty = true;
-                        }
-                    }
-                });
+                .changed();
         }
 
         ui.separator();
@@ -1589,7 +2212,7 @@ impl RustyEditorApp {
                     }
                     Err(err) => {
                         cfg.start_with_windows = false;
-                        self.status_toast = Some(err);
+                        self.notify_error(err);
                     }
                 }
             } else {
@@ -1609,7 +2232,7 @@ impl RustyEditorApp {
                     if cfg.start_with_windows_elevated {
                         cfg.start_with_windows = false;
                     }
-                    self.status_toast = Some(if cfg.start_with_windows_elevated {
+                    self.notify(if cfg.start_with_windows_elevated {
                         Localizer::get("Toast_ElevatedOn")
                     } else {
                         Localizer::get("Toast_ElevatedOff")
@@ -1617,7 +2240,7 @@ impl RustyEditorApp {
                 }
                 Err(err) => {
                     cfg.start_with_windows_elevated = windows_sys::is_elevated_startup_enabled();
-                    self.status_toast = Some(err);
+                    self.notify_error(err);
                 }
             }
             *dirty = true;
@@ -1646,6 +2269,10 @@ impl RustyEditorApp {
             "Updater_CurrentVersion",
             &[&self.snapshot.app_version, &mode_label],
         ));
+        if !UPDATES_ENABLED {
+            ui.label(Localizer::get("Updater_Disabled"));
+            return;
+        }
         ui.label(if self.snapshot.release_signing_enforced {
             Localizer::get("Updater_VerifySigned")
         } else {
@@ -1686,6 +2313,7 @@ impl RustyEditorApp {
 
         let upd_busy = self.snapshot.update_status.is_busy();
         let upd_status = self.snapshot.update_status.clone();
+        let pal = Palette::of(ui.visuals());
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(
@@ -1701,14 +2329,11 @@ impl RustyEditorApp {
                     ui.label(Localizer::get("Updater_Checking"));
                 }
                 UpdateStatus::UpToDate => {
-                    ui.colored_label(
-                        Color32::from_rgb(76, 217, 130),
-                        Localizer::get("Updater_UpToDate"),
-                    );
+                    ui.colored_label(pal.success, Localizer::get("Updater_UpToDate"));
                 }
                 UpdateStatus::Available(rel) => {
                     ui.colored_label(
-                        Color32::from_rgb(100, 210, 255),
+                        pal.info,
                         Localizer::format("Updater_AvailableBanner", &[&rel.version]),
                     );
                     if ui.button(Localizer::get("Updater_UpdateNow")).clicked() {
@@ -1716,10 +2341,7 @@ impl RustyEditorApp {
                     }
                 }
                 UpdateStatus::Error(err) => {
-                    ui.colored_label(
-                        Color32::from_rgb(245, 86, 86),
-                        Localizer::format("Updater_Error", &[err]),
-                    );
+                    ui.colored_label(pal.error, Localizer::format("Updater_Error", &[err]));
                 }
                 _ => {}
             }
@@ -1727,11 +2349,484 @@ impl RustyEditorApp {
     }
 }
 
-fn apply_steelseries_dark_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::from_rgb(18, 21, 28);
-    visuals.panel_fill = Color32::from_rgb(18, 21, 28);
-    visuals.selection.bg_fill = Color32::from_rgb(255, 90, 31);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(255, 90, 31);
-    ctx.set_visuals(visuals);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2, Shape};
+
+    /// The language is shared by the whole process, so these tests take turns.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    /// Runs the editor without a window, a daemon or a settings file.
+    struct Harness {
+        ctx: egui::Context,
+        app: RustyEditorApp,
+        time: f64,
+        texts: Vec<(String, Pos2)>,
+        /// Where each text is, together with the area it may be drawn in.
+        rects: Vec<(String, egui::Rect, egui::Rect)>,
+        size: egui::Vec2,
+        _turn: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+            let mut config = ConfigPresets::create_default();
+            ConfigService::normalize(&mut config);
+            let snapshot = EditorSnapshot {
+                config,
+                config_rev: 1,
+                config_save_error: None,
+                peripherals: Vec::new(),
+                gamesense_state: "Connected".to_string(),
+                gamesense_error: None,
+                oled_width: 128,
+                oled_height: 40,
+                oled_packed_bytes: vec![0; 640],
+                active_screen_name: String::new(),
+                device_display_name: String::new(),
+                seconds_remaining: 5.0,
+                is_paused: false,
+                cpu_temp_c: None,
+                gpu_temp_c: None,
+                gpu_devices: Vec::new(),
+                network_interfaces: vec!["Ethernet".to_string()],
+                storage_drives: Vec::new(),
+                all_sensors: vec![SensorInfo {
+                    identifier: "/gpu/fan/rpm".to_string(),
+                    hardware_name: "Arc".to_string(),
+                    hardware_type: "GpuIntel".to_string(),
+                    sensor_name: "GPU Fan".to_string(),
+                    sensor_type: "Fan".to_string(),
+                    value: Some(1000.0),
+                    unit: "RPM".to_string(),
+                }],
+                missing_metrics: Vec::new(),
+                is_laptop: false,
+                is_admin: true,
+                pawnio_installed: true,
+                pawnio_bundled: true,
+                daemon_quitting: false,
+                focus_requested: false,
+                app_version: String::new(),
+                install_mode: InstallMode::Portable,
+                update_status: UpdateStatus::Idle,
+                release_signing_enforced: false,
+            };
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            let client = IpcClient::new(0, String::new());
+            let mut harness = Self {
+                ctx,
+                app: RustyEditorApp::new(client, snapshot),
+                time: 0.0,
+                texts: Vec::new(),
+                rects: Vec::new(),
+                size: egui::vec2(1040.0, 1400.0),
+                _turn: turn,
+            };
+            harness.frame(Vec::new());
+            harness.frame(Vec::new());
+            harness
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            fn collect(shape: &Shape, out: &mut Vec<(String, egui::Rect)>) {
+                match shape {
+                    Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                    Shape::Text(t) => out.push((
+                        t.galley.text().to_string(),
+                        t.galley.rect.translate(t.pos.to_vec2()),
+                    )),
+                    _ => {}
+                }
+            }
+            self.time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let output = self.ctx.run(input, |ctx| {
+                eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest());
+            });
+            self.texts.clear();
+            self.rects.clear();
+            for clipped in &output.shapes {
+                let mut found = Vec::new();
+                collect(&clipped.shape, &mut found);
+                for (text, rect) in found {
+                    self.texts.push((text.clone(), rect.center()));
+                    self.rects.push((text, rect, clipped.clip_rect));
+                }
+            }
+        }
+
+        fn button(&mut self, pos: Pos2, pressed: bool) {
+            self.frame(vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+
+        fn click_at(&mut self, pos: Pos2) {
+            self.frame(vec![Event::PointerMoved(pos)]);
+            self.button(pos, true);
+            self.button(pos, false);
+            self.frame(Vec::new());
+        }
+
+        fn find(&self, text: &str) -> Pos2 {
+            self.texts
+                .iter()
+                .find(|(t, _)| t == text)
+                .unwrap_or_else(|| panic!("no '{text}' in {:?}", self.texts))
+                .1
+        }
+
+        fn count(&self, text: &str) -> usize {
+            self.texts.iter().filter(|(t, _)| t == text).count()
+        }
+
+        fn click(&mut self, text: &str) {
+            self.click_at(self.find(text));
+        }
+
+        fn undo(&mut self) {
+            self.click(&format!("↩ {}", Localizer::get("Ui_Undo")));
+        }
+
+        fn names(&self) -> Vec<String> {
+            self.app
+                .cfg
+                .screens
+                .iter()
+                .map(|s| s.name.clone())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_deleted_screen_comes_back_with_undo() {
+        let mut h = Harness::new();
+        let before = h.names();
+        h.click("X");
+        assert_eq!(h.names(), before[1..]);
+        h.find(&Localizer::get("Toast_ScreenRemoved"));
+        h.undo();
+        assert_eq!(h.names(), before);
+        assert!(h.app.undo.is_empty());
+
+        // The same with a preset and the keyboard shortcut.
+        h.click(&Localizer::get("Preset_None"));
+        h.click(&Localizer::get("Ui_PresetGrid"));
+        assert_ne!(h.names(), before);
+        h.frame(vec![Event::Key {
+            key: Key::Z,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        }]);
+        assert_eq!(h.names(), before);
+    }
+
+    #[test]
+    fn a_drag_and_a_typed_name_are_one_undo_step_each() {
+        let mut h = Harness::new();
+        let (name, secs) = (h.names()[0].clone(), h.app.cfg.screens[0].duration_seconds);
+
+        let start = h.find(&Localizer::get("Ui_DurationSeconds")) + egui::vec2(90.0, 0.0);
+        h.frame(vec![Event::PointerMoved(start)]);
+        h.button(start, true);
+        let mut seen = Vec::new();
+        for dx in [10.0, 20.0, 30.0] {
+            h.frame(vec![Event::PointerMoved(start + egui::vec2(dx, 0.0))]);
+            seen.push(h.app.cfg.screens[0].duration_seconds);
+        }
+        h.button(start + egui::vec2(30.0, 0.0), false);
+        assert!(seen[0] < seen[1] && seen[1] < seen[2], "{seen:?}");
+
+        let field = h.find(&Localizer::get("Ui_Name")) + egui::vec2(120.0, 0.0);
+        h.click_at(field);
+        for c in ["1", "2", "3"] {
+            h.frame(vec![Event::Text(c.to_string())]);
+        }
+        assert_eq!(h.names()[0], format!("{name}123"));
+
+        h.undo();
+        assert_eq!(h.names()[0], name);
+        assert_eq!(h.app.cfg.screens[0].duration_seconds, seen[2]);
+        h.undo();
+        assert_eq!(h.app.cfg.screens[0].duration_seconds, secs);
+        assert!(h.app.undo.is_empty());
+    }
+
+    #[test]
+    fn the_edited_screen_is_pinned_until_the_tab_is_left() {
+        let mut h = Harness::new();
+        assert_eq!(h.app.pinned_screen, None);
+        let second = h.names()[1].clone();
+        h.click(&second);
+        let id = h.app.cfg.screens[1].id.clone();
+        assert_eq!(h.app.pinned_screen, Some(id.clone()));
+        h.click(&Localizer::get("Ui_PinEdited"));
+        assert_eq!(h.app.pinned_screen, None);
+        h.click(&Localizer::get("Ui_PinEdited"));
+        assert_eq!(h.app.pinned_screen, Some(id));
+        h.click(&Localizer::get("Tab_Settings"));
+        assert_eq!(h.app.pinned_screen, None);
+    }
+
+    #[test]
+    fn the_window_takes_the_chosen_theme_at_once() {
+        let mut h = Harness::new();
+        h.click(&Localizer::get("Tab_Settings"));
+        for (name, dark) in [("Ui_ThemeDarkSteel", true), ("Ui_ThemeLight", false)] {
+            h.click(&Localizer::get(name));
+            h.frame(Vec::new());
+            assert_eq!(h.ctx.style().visuals.dark_mode, dark, "{name}");
+        }
+        h.click(&Localizer::get("Ui_ThemeAuto"));
+        assert_eq!(h.app.cfg.app_theme, PillTheme::AutoWindows);
+    }
+
+    #[test]
+    fn a_clock_is_not_offered_a_progress_bar_or_decimals() {
+        let mut h = Harness::new();
+        let bar = Localizer::get("Ui_ProgressBar");
+        let decimals = Localizer::get("Slot_Decimals");
+        h.app.cfg.screens[0].layout = LayoutTemplate::HeroSingle;
+        h.frame(Vec::new());
+        assert_eq!((h.count(&bar), h.count(&decimals)), (1, 1));
+        let slot = &mut h.app.cfg.screens[0].slots[0];
+        slot.set_primary_metric(MetricType::ClockTime);
+        slot.secondary_metric = MetricType::None;
+        h.frame(Vec::new());
+        assert_eq!((h.count(&bar), h.count(&decimals)), (0, 0));
+    }
+
+    #[test]
+    fn a_preset_can_be_saved_changed_chosen_and_deleted() {
+        let mut h = Harness::new();
+        let before = h.names();
+        h.click(&Localizer::get("Preset_SaveAs"));
+        h.frame(Vec::new());
+        h.frame(vec![Event::Text("Gaming".to_string())]);
+        h.click(&Localizer::get("Preset_Save"));
+        assert_eq!(h.app.cfg.active_preset.as_deref(), Some("Gaming"));
+
+        h.click("X");
+        assert_eq!(h.names(), before[1..]);
+        h.click(&Localizer::format("Preset_Modified", &["Gaming"]));
+        h.click("Gaming");
+        assert_eq!(h.names(), before);
+        h.find("Gaming");
+
+        h.click(&Localizer::get("Preset_Delete"));
+        assert!(h.app.cfg.presets.is_empty());
+        h.undo();
+        assert_eq!(h.app.cfg.presets.len(), 1);
+        assert_eq!(h.app.cfg.active_preset.as_deref(), Some("Gaming"));
+        h.undo();
+        assert_eq!(h.names(), before[1..]);
+    }
+
+    /// In the smallest window, in every language: nothing leaves it or covers something else.
+    #[test]
+    fn texts_do_not_overlap_or_leave_the_window() {
+        let mut problems = Vec::new();
+        let mut h = Harness::new();
+        h.size = egui::vec2(840.0, 2400.0);
+        h.app.cfg.peripherals.enabled = false;
+        h.app.cfg.save_preset("Gaming");
+        h.app.cfg.screens[0].layout = LayoutTemplate::ProgressBars;
+        h.app.cfg.screens[0].slots[0].primary_metric = MetricType::MouseDpi;
+        h.app.cfg.screens[2].name = "Ш".repeat(60);
+        h.app.cfg.screens[2].name_key = None;
+        let before = Localizer::current_language();
+        for lang in AppLanguage::ALL {
+            Localizer::set_language(lang);
+            h.app.cfg.language = Some(lang.code().to_string());
+            localize_screen_names(&mut h.app.cfg);
+            for tab in [
+                ActiveTab::Screens,
+                ActiveTab::PillWidget,
+                ActiveTab::Peripherals,
+                ActiveTab::Alerts,
+                ActiveTab::Sensors,
+                ActiveTab::Settings,
+            ] {
+                h.app.tab = tab;
+                h.frame(Vec::new());
+                h.frame(Vec::new());
+                let texts: Vec<_> = (h.rects.iter())
+                    .filter(|(text, rect, clip)| !text.trim().is_empty() && clip.intersects(*rect))
+                    .collect();
+                for (i, (text, rect, _)) in texts.iter().enumerate() {
+                    if rect.right() > h.size.x {
+                        problems.push(format!("{lang:?} {tab:?}: '{text}' leaves the window"));
+                    }
+                    for (other, other_rect, _) in &texts[i + 1..] {
+                        if rect.shrink(2.0).intersects(other_rect.shrink(2.0)) {
+                            problems.push(format!("{lang:?} {tab:?}: '{text}' covers '{other}'"));
+                        }
+                    }
+                }
+            }
+        }
+        Localizer::set_language(before);
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    #[test]
+    fn a_field_can_be_turned_off_and_keeps_its_settings() {
+        let mut h = Harness::new();
+        let label = Localizer::get("Slot_Label");
+        let shown = h.count(&label);
+        let metric = h.app.cfg.screens[0].slots[1].primary_metric;
+        h.click(&Localizer::format("Screen_SlotHeader", &["2"]));
+        let slot = &h.app.cfg.screens[0].slots[1];
+        assert!(!slot.enabled);
+        assert_eq!(slot.primary_metric, metric);
+        assert_eq!(h.count(&label), shown - 1);
+        h.undo();
+        assert!(h.app.cfg.screens[0].slots[1].enabled);
+    }
+
+    #[test]
+    fn main_switches_turn_the_peripherals_and_the_pill_off() {
+        let mut h = Harness::new();
+        let tab = Localizer::get("Tab_Peripherals");
+        h.click(&tab);
+        h.click(&Localizer::get("Peripherals_Enable"));
+        assert!(!h.app.cfg.peripherals.enabled);
+        // The other options are locked now.
+        let bluetooth = h.app.cfg.peripherals.enable_bluetooth;
+        h.click(&Localizer::get("Ui_Bluetooth"));
+        assert_eq!(h.app.cfg.peripherals.enable_bluetooth, bluetooth);
+
+        h.click(&Localizer::get("Tab_PillWidget"));
+        h.find(&Localizer::get("Pill_PeripheralsOff"));
+        let pill = h.app.cfg.pill_widget.enabled;
+        h.click(&Localizer::get("Pill_Enable"));
+        assert_eq!(h.app.cfg.pill_widget.enabled, pill);
+        h.click(&Localizer::get("Tab_Screens"));
+        h.find(&Localizer::get("Screens_Hidden"));
+    }
+
+    #[test]
+    fn wireless_metrics_are_offered_only_while_the_devices_are_on() {
+        let mut h = Harness::new();
+        let note = Localizer::get("Slot_PeripheralsOff");
+        let dpi = MetricCatalog::get(MetricType::MouseDpi).display_name();
+        let cpu = MetricCatalog::get(MetricType::CpuLoad).display_name();
+        let slot = &mut h.app.cfg.screens[0].slots[0];
+        slot.primary_metric = MetricType::CpuLoad;
+        slot.secondary_metric = MetricType::MouseDpi;
+        h.frame(Vec::new());
+        assert_eq!((h.count(&note), h.count(&dpi)), (0, 1));
+        h.app.cfg.peripherals.enabled = false;
+        h.frame(Vec::new());
+        // Already chosen: still named, with a note. Another field does not offer it.
+        assert_eq!((h.count(&note), h.count(&dpi)), (1, 1));
+        h.app.cfg.screens[0].slots[0].secondary_metric = MetricType::None;
+        h.frame(Vec::new());
+        assert_eq!(h.count(&note), 0);
+        h.click(&cpu);
+        h.frame(Vec::new());
+        assert_eq!(h.count(&dpi), 0);
+    }
+
+    #[test]
+    fn a_battery_is_not_offered_to_a_pc_without_one() {
+        let mut h = Harness::new();
+        h.app.snapshot.missing_metrics = vec![MetricType::BatteryPercent];
+        let battery = MetricCatalog::get(MetricType::BatteryPercent).display_name();
+        let note = Localizer::format("Slot_NoReading", &[&battery]);
+        h.app.cfg.screens[0].slots[0].primary_metric = MetricType::BatteryPercent;
+        h.frame(Vec::new());
+        assert_eq!((h.count(&battery), h.count(&note)), (1, 1));
+        // The open list has the chosen one only.
+        h.click(&battery);
+        h.frame(Vec::new());
+        let second = h.app.cfg.screens[0].slots[1].primary_metric;
+        h.app.cfg.screens[0].slots[0].primary_metric = second;
+        h.frame(Vec::new());
+        assert_eq!((h.count(&battery), h.count(&note)), (0, 0));
+    }
+
+    #[test]
+    fn a_screen_of_wireless_devices_is_not_pinned_while_those_are_off() {
+        let mut h = Harness::new();
+        let idx = (h.app.cfg.screens.iter())
+            .position(|s| s.is_peripherals_only())
+            .unwrap();
+        let name = h.names()[idx].clone();
+        h.click(&name);
+        assert!(h.app.pinned_screen.is_some());
+        h.app.cfg.peripherals.enabled = false;
+        h.frame(Vec::new());
+        assert_eq!(h.app.pinned_screen, None);
+    }
+
+    #[test]
+    fn alert_thresholds_follow_the_temperature_unit() {
+        let mut h = Harness::new();
+        h.app.cfg.temperature_unit = TemperatureUnit::Fahrenheit;
+        h.app.cfg.temperature_alert.cpu_temp_threshold_c = 90.0;
+        h.app.snapshot.cpu_temp_c = Some(50.0);
+        h.click(&Localizer::get("Tab_Alerts"));
+        h.find(&Localizer::format("Alerts_CpuThreshold", &["°F"]));
+        h.find("194");
+        h.find("CPU: 122.0°F | GPU: --");
+        assert_eq!(h.app.cfg.temperature_alert.cpu_temp_threshold_c, 90.0);
+    }
+
+    #[test]
+    fn sensor_and_network_adapter_can_be_chosen() {
+        let mut h = Harness::new();
+        h.app.cfg.screens[0].slots[0].primary_metric = MetricType::CustomSensor;
+        h.app.cfg.screens[0].slots[0].custom_sensor_id = None;
+        h.frame(Vec::new());
+        h.click("--");
+        h.click("Arc · GPU Fan (Fan)");
+        let slot = &h.app.cfg.screens[0].slots[0];
+        assert_eq!(slot.custom_sensor_id.as_deref(), Some("/gpu/fan/rpm"));
+
+        h.app.cfg.selected_network_interface = None;
+        h.click(&Localizer::get("Tab_Settings"));
+        let label = h.find(&Localizer::get("Settings_NetworkInterface"));
+        let auto = Localizer::get("Ui_Auto");
+        let combo = h
+            .texts
+            .iter()
+            .find(|(t, p)| *t == auto && (p.y - label.y).abs() < 4.0)
+            .expect("adapter combo box")
+            .1;
+        h.click_at(combo);
+        h.click("Ethernet");
+        let chosen = h.app.cfg.selected_network_interface.as_deref();
+        assert_eq!(chosen, Some("Ethernet"));
+    }
+
+    /// The shortcut, installer, window and tray must all show the same icon.
+    #[test]
+    fn icon_file_matches_the_window_icon() {
+        let ico = include_bytes!("../../../assets/app-icon.ico");
+        let le32 = |o: usize| u32::from_le_bytes(ico[o..o + 4].try_into().unwrap()) as usize;
+        let (rgba, width, _) = create_app_icon_rgba();
+        let entry = (0..usize::from(ico[4]))
+            .map(|i| 6 + i * 16)
+            .find(|&e| u32::from(ico[e]) == width)
+            .expect("icon has the window icon size");
+        let (len, offset) = (le32(entry + 8), le32(entry + 12));
+        let png = tiny_skia::Pixmap::decode_png(&ico[offset..offset + len]).unwrap();
+        assert_eq!(png.data(), rgba.as_slice());
+    }
 }

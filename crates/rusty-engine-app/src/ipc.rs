@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use rusty_engine_core::models::{AppConfig, SensorInfo};
+use rusty_engine_core::models::{AppConfig, MetricType, SensorInfo};
 use rusty_engine_core::peripherals::PeripheralState;
 use rusty_engine_core::updater::{InstallMode, UpdateStatus};
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,8 @@ pub enum IpcCommand {
     },
     NextScreen,
     PrevScreen,
-    SelectScreen(String),
+    /// Shows one screen without rotation until it gets `None` or the editor closes.
+    PinScreen(Option<String>),
     TogglePause,
     TriggerTestAlert,
     ReloadPawnIoDriver,
@@ -47,6 +48,8 @@ pub enum IpcCommand {
 pub struct EditorSnapshot {
     pub config: AppConfig,
     pub config_rev: u64,
+    /// Why the last attempt to write the settings file failed.
+    pub config_save_error: Option<String>,
     pub peripherals: Vec<PeripheralState>,
     pub gamesense_state: String,
     pub gamesense_error: Option<String>,
@@ -60,7 +63,12 @@ pub struct EditorSnapshot {
     pub cpu_temp_c: Option<f32>,
     pub gpu_temp_c: Option<f32>,
     pub gpu_devices: Vec<String>,
+    pub network_interfaces: Vec<String>,
+    pub storage_drives: Vec<String>,
     pub all_sensors: Vec<SensorInfo>,
+    /// Metrics without a reading on this PC.
+    pub missing_metrics: Vec<MetricType>,
+    pub is_laptop: bool,
     pub is_admin: bool,
     pub pawnio_installed: bool,
     pub pawnio_bundled: bool,

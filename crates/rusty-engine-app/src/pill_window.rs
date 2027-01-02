@@ -46,8 +46,8 @@ mod win_pill {
         SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
         SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UnregisterClassW,
         UpdateLayeredWindow, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::PCWSTR;
 
@@ -62,6 +62,9 @@ mod win_pill {
     }
 
     static DRAG_STATE: Mutex<Option<DragState>> = Mutex::new(None);
+
+    /// Set when Windows settings change, so `PillTheme::AutoWindows` is redrawn in the new theme.
+    static SETTINGS_CHANGED: AtomicBool = AtomicBool::new(false);
 
     unsafe fn work_area_for_window(hwnd: HWND) -> RECT {
         unsafe {
@@ -216,6 +219,10 @@ mod win_pill {
                         cb(PillCommand::OpenEditor);
                     }
                     LRESULT(0)
+                }
+                WM_SETTINGCHANGE => {
+                    SETTINGS_CHANGED.store(true, Ordering::Relaxed);
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
                 _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
@@ -389,7 +396,8 @@ mod win_pill {
                         let flash_expired =
                             dpi_flash_deadline.is_some_and(|dl| std::time::Instant::now() >= dl);
                         let cur_rev = dirty_rev.load(Ordering::Relaxed);
-                        if cur_rev == last_rendered_rev && !flash_expired {
+                        let settings_changed = SETTINGS_CHANGED.load(Ordering::Relaxed);
+                        if cur_rev == last_rendered_rev && !flash_expired && !settings_changed {
                             continue;
                         }
 
@@ -413,6 +421,7 @@ mod win_pill {
                         if flash_expired {
                             dpi_flash_deadline = None;
                         }
+                        SETTINGS_CHANGED.store(false, Ordering::Relaxed);
 
                         if let Ok(mut guard) = DRAG_STATE.lock()
                             && let Some(st) = guard.as_mut()
@@ -487,6 +496,15 @@ mod win_pill {
                             dpi_flash_deadline = Some(
                                 std::time::Instant::now() + std::time::Duration::from_millis(1600),
                             );
+                        }
+                        // Nothing to show: an empty capsule would only cover other windows.
+                        if rendered.segments.is_empty() {
+                            if last_visible {
+                                let _ = ShowWindow(hwnd, SW_HIDE);
+                                last_visible = false;
+                            }
+                            last_rendered_rev = cur_rev;
+                            continue;
                         }
                         push_layered_surface(hwnd, &rendered);
                         if !last_visible {

@@ -6,8 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use rusty_engine_core::models::{
-    BatteryAlertConfig, PeripheralsConfig, PillOrientation, PillTheme, PillWidgetConfig,
-    PixelIconType,
+    BatteryAlertConfig, PeripheralsConfig, PillOrientation, PillWidgetConfig, PixelIconType,
 };
 use rusty_engine_core::peripherals::{DeviceStatus, PeripheralKind, PeripheralState};
 use rusty_engine_core::rendering::{PixelCanvas, PixelFont5x7, PixelIcons};
@@ -37,6 +36,34 @@ pub struct RenderedPill {
     /// Straight RGBA8888 pixels for live preview inside the egui editor.
     pub rgba: Vec<u8>,
     pub segments: Vec<PillSegment>,
+}
+
+/// Status colors dark enough to read on the light pill and bright enough on the dark one.
+struct PillPalette {
+    text: [u8; 3],
+    low_battery: [u8; 3],
+    charging: [u8; 3],
+    dpi_highlight: [u8; 3],
+}
+
+impl PillPalette {
+    fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                text: [238, 242, 248],
+                low_battery: [255, 78, 78],
+                charging: [78, 214, 140],
+                dpi_highlight: [255, 130, 55],
+            }
+        } else {
+            Self {
+                text: [26, 30, 38],
+                low_battery: [190, 32, 32],
+                charging: [20, 122, 64],
+                dpi_highlight: [190, 70, 0],
+            }
+        }
+    }
 }
 
 pub struct PillRenderer {
@@ -194,11 +221,8 @@ impl PillRenderer {
         let gap = (6.0 * scale).round();
         let seg_gap = (12.0 * scale).round();
 
-        let dark = match pill_cfg.theme {
-            PillTheme::DarkSteel => true,
-            PillTheme::Light => false,
-            PillTheme::AutoWindows => !crate::windows_sys::is_windows_light_theme(),
-        };
+        let dark = crate::theme::is_dark(pill_cfg.theme);
+        let palette = PillPalette::new(dark);
         let alpha_u8 = (pill_cfg.opacity.clamp(0.35, 1.0) * 255.0).round() as u8;
 
         // Compute segment widths
@@ -317,17 +341,16 @@ impl PillRenderer {
                     255u8
                 };
 
-                let fg = if seg.is_low_battery {
-                    [255, 78, 78, dim_alpha]
+                let (rgb, fg_alpha) = if seg.is_low_battery {
+                    (palette.low_battery, dim_alpha)
                 } else if seg.is_charging {
-                    [78, 214, 140, dim_alpha]
+                    (palette.charging, dim_alpha)
                 } else if seg.is_dpi_highlighted {
-                    [255, 130, 55, 255]
-                } else if dark {
-                    [238, 242, 248, dim_alpha]
+                    (palette.dpi_highlight, 255)
                 } else {
-                    [26, 30, 38, dim_alpha]
+                    (palette.text, dim_alpha)
                 };
+                let fg = [rgb[0], rgb[1], rgb[2], fg_alpha];
 
                 let icon_type = match seg.kind {
                     PeripheralKind::Mouse => PixelIconType::Mouse,

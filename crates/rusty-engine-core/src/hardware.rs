@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use crate::models::{AppConfig, HardwareSnapshot, MetricType, NetworkSpeedUnit, TemperatureUnit};
+use crate::models::{
+    AppConfig, HardwareSnapshot, MetricCatalog, MetricType, NetworkSpeedUnit, TemperatureUnit,
+};
 use crate::peripherals::{DeviceStatus, PeripheralKind, PeripheralState};
 
 #[derive(Debug, Clone)]
@@ -240,6 +242,17 @@ impl MetricFormatter {
         }
     }
 
+    /// Metrics that have no reading on this PC now.
+    pub fn missing_metrics(snapshot: &HardwareSnapshot, config: &AppConfig) -> Vec<MetricType> {
+        let missing = FormattedMetric::missing().text;
+        MetricCatalog::ALL
+            .iter()
+            .map(|m| m.metric_type)
+            .filter(|m| !m.needs_source())
+            .filter(|m| Self::resolve(snapshot, *m, config, None, 0, false).text == missing)
+            .collect()
+    }
+
     pub fn history_key(metric: MetricType, custom_id: Option<&str>) -> String {
         match metric {
             MetricType::CustomSensor => format!("custom:{}", custom_id.unwrap_or("")),
@@ -328,10 +341,7 @@ impl MetricFormatter {
     }
 
     fn to_unit(temp_c: f64, unit: TemperatureUnit) -> f64 {
-        match unit {
-            TemperatureUnit::Celsius => temp_c,
-            TemperatureUnit::Fahrenheit => temp_c * 9.0 / 5.0 + 32.0,
-        }
+        unit.from_celsius(temp_c)
     }
 
     fn format_percent(value: Option<f32>, decimals: usize) -> FormattedMetric {

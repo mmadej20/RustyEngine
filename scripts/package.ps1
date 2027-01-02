@@ -50,7 +50,8 @@ if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
 New-Item -ItemType Directory -Force $stage | Out-Null
 New-Item -ItemType Directory -Force $dist | Out-Null
 
-$targetRelease = Join-Path $root 'target/release'
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
+$targetRelease = Join-Path $targetDir 'release'
 Copy-Item (Join-Path $targetRelease 'RustyEngine.exe') $stage
 Copy-Item (Join-Path $targetRelease 'rusty-engine-probe.exe') $stage
 Copy-Item (Join-Path $root 'LICENSE.txt') $stage
@@ -69,7 +70,7 @@ if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $pawnIoSha256) {
 }
 Copy-Item $setup $stage
 
-# Official signed PawnIO.Modules (AMDFamily17.bin for Ryzen Family 17h-1Ah including Zen 5 9600X)
+# Official signed PawnIO.Modules (AMDFamily17.bin for Ryzen Family 17h-1Ah including Zen 5 9600X, IntelMSR.bin for Intel Core)
 $modCache = Join-Path $publish "cache/pawnio-modules-$pawnIoModulesVersion"
 $modZip = Join-Path $modCache "release_0_2_12.zip"
 if (-not (Test-Path $modZip)) {
@@ -85,7 +86,9 @@ if (Test-Path $modExtract) { Remove-Item $modExtract -Recurse -Force }
 Expand-Archive -Path $modZip -DestinationPath $modExtract -Force
 $pawnioStage = Join-Path $stage 'pawnio'
 New-Item -ItemType Directory -Force $pawnioStage | Out-Null
-Copy-Item (Join-Path $modExtract 'AMDFamily17.bin') (Join-Path $pawnioStage 'AMDFamily17.bin')
+foreach ($module in 'AMDFamily17.bin', 'IntelMSR.bin') {
+    Copy-Item (Join-Path $modExtract $module) (Join-Path $pawnioStage $module)
+}
 Copy-Item (Join-Path $modExtract 'COPYING') (Join-Path $pawnioStage 'COPYING.txt')
 
 @"
@@ -93,9 +96,9 @@ PawnIO_setup.exe is the official, unmodified setup of the PawnIO driver $pawnIoV
 Copyright (C) namazso, https://pawnio.eu/
 It is a separate program with its own terms. Driver source code (GPL-2.0-or-later):
 https://github.com/namazso/PawnIO
-pawnio\AMDFamily17.bin is the official signed module from PawnIO.Modules $pawnIoModulesVersion
+pawnio\AMDFamily17.bin and pawnio\IntelMSR.bin are the official signed modules from PawnIO.Modules $pawnIoModulesVersion
 (LGPL-2.1-or-later, https://github.com/namazso/PawnIO.Modules).
-The driver is optional: it is needed only for AMD Ryzen CPU temperature and package power sensors.
+The driver is optional: it is needed only for AMD Ryzen and Intel Core CPU temperature and package power sensors.
 "@ | Out-File (Join-Path $stage 'PawnIO-NOTICE.txt') -Encoding ascii
 
 # 1. Portable ZIP (consistent clean version naming matching the .exe installer)

@@ -281,6 +281,13 @@ fn incott_sleep_retains_cached_battery_and_dpi_never_shows_zero() {
     assert!(!list2[0].battery.as_ref().unwrap().is_cached);
     assert_eq!(list2[0].dpi.as_ref().map(|d| d.dpi_x), Some(1600));
 
+    // The master switch hides every device, also the cached ones.
+    let off = PeripheralsConfig {
+        enabled: false,
+        ..cfg.clone()
+    };
+    assert!(manager.poll_once(&off, true).is_empty());
+
     // Flush cache and simulate a fresh daemon startup while mouse is asleep (no pushes yet):
     // MUST hydrate 76% and 1600 DPI from disk cache as Asleep instead of 0% / None!
     manager.flush_cache();

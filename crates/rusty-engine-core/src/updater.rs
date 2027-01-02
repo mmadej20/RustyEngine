@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::UpdaterConfig;
 
+/// Forks can set this to `false`, so that an upstream release does not replace their build.
+pub const UPDATES_ENABLED: bool = true;
+
 pub const GITHUB_REPO: &str = "mmadej20/RustyEngine";
 pub const LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/mmadej20/RustyEngine/releases/latest";

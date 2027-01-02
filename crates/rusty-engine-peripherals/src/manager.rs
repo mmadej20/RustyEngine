@@ -62,6 +62,9 @@ impl PeripheralManager {
     /// Runs one complete polling pass across Tier 1 (Incott, SteelSeries, Logitech, Razer),
     /// Tier 2 (OEM 2.4 GHz), Controllers, and Tier 0 (Universal Bluetooth / BLE BAS / Standard HID).
     pub fn poll_once(&self, cfg: &PeripheralsConfig, force_all: bool) -> Vec<PeripheralState> {
+        if !cfg.enabled {
+            return Vec::new();
+        }
         let hid_devices = self.transport.enumerate();
         let mut by_id: HashMap<String, PeripheralState> = HashMap::new();
         let mut claimed_vid_pids: Vec<(u16, u16)> = Vec::new();

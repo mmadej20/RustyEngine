@@ -423,6 +423,17 @@ impl ConfigService {
         config.pill_widget.opacity = config.pill_widget.opacity.clamp(0.35, 1.0);
         config.pill_widget.scale = config.pill_widget.scale.clamp(0.75, 2.0);
 
+        config.presets.retain(|p| !p.name.trim().is_empty());
+        config.presets.truncate(AppConfig::MAX_PRESETS);
+        for preset in &mut config.presets {
+            preset.name = preset.name.trim().to_string();
+            preset.settings.presets.clear();
+            Self::normalize(&mut preset.settings);
+        }
+        if let Some(name) = &config.active_preset {
+            config.active_preset = config.preset(name).map(|p| p.name.clone());
+        }
+
         if config.screens.is_empty() {
             config.screens = ConfigPresets::create_default().screens;
         }
@@ -439,13 +450,15 @@ impl ConfigService {
             {
                 screen.name_key = None;
             }
+            if let Some(key) = &screen.name_key
+                && ScreenNames::is_former(key, &screen.name)
+            {
+                screen.name = ScreenNames::get(key);
+            }
             screen.duration_seconds = screen.duration_seconds.clamp(1, 300);
             let required = MetricCatalog::required_slot_count(screen.layout);
             while screen.slots.len() < required {
-                screen.slots.push(WidgetSlotConfig {
-                    primary_metric: MetricType::None,
-                    ..Default::default()
-                });
+                screen.slots.push(WidgetSlotConfig::unused());
             }
         }
     }

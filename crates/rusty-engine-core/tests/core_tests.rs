@@ -7,7 +7,7 @@ use rusty_engine_core::hardware::{MetricFormatter, MetricHistoryStore, NetworkAd
 use rusty_engine_core::localization::{AppLanguage, Localizer, ScreenNames};
 use rusty_engine_core::models::{
     AlertKind, AlertStatus, AppConfig, HardwareSnapshot, LayoutTemplate, MetricType,
-    OledDeviceProfile, OledDeviceSpec, OledRenderMode, ScreenConfig, TemperatureUnit,
+    OledDeviceProfile, OledDeviceSpec, OledRenderMode, PillTheme, ScreenConfig, TemperatureUnit,
     WidgetSlotConfig,
 };
 use rusty_engine_core::peripherals::{
@@ -18,18 +18,33 @@ use rusty_engine_core::rendering::{OledRenderer, PixelCanvas};
 use rusty_engine_core::scheduler::{ScreenSchedulerService, SnapshotProvider};
 
 #[test]
-fn locales_have_full_key_parity_across_en_pl_uk() {
+fn locales_have_the_same_keys_and_placeholders() {
+    let placeholders = |text: &str| -> Vec<String> {
+        let mut found: Vec<String> = (0..10)
+            .map(|i| format!("{{{i}}}"))
+            .filter(|p| text.contains(p.as_str()))
+            .collect();
+        found.sort();
+        found
+    };
     let en = Localizer::map_for(AppLanguage::En);
-    let pl = Localizer::map_for(AppLanguage::Pl);
-    let uk = Localizer::map_for(AppLanguage::Uk);
-
     assert!(en.len() >= 230);
-    assert_eq!(en.len(), pl.len(), "PL locale has extra or missing keys");
-    assert_eq!(en.len(), uk.len(), "UK locale has extra or missing keys");
-    for key in en.keys() {
-        assert!(pl.contains_key(key), "Missing PL key: {key}");
-        assert!(uk.contains_key(key), "Missing UK key: {key}");
+    for lang in AppLanguage::ALL {
+        let map = Localizer::map_for(lang);
+        assert_eq!(en.len(), map.len(), "{lang:?} has extra or missing keys");
+        for (key, text) in en {
+            let translated = map
+                .get(key)
+                .unwrap_or_else(|| panic!("Missing {lang:?} key: {key}"));
+            assert_eq!(
+                placeholders(text),
+                placeholders(translated),
+                "{lang:?} {key}"
+            );
+        }
     }
+    assert_eq!(AppLanguage::parse_opt(Some("de-AT")), Some(AppLanguage::De));
+    assert_eq!(AppLanguage::parse_opt(Some("cs-CZ")), Some(AppLanguage::Cs));
 }
 
 #[test]
@@ -87,8 +102,22 @@ fn config_migrates_v2_csharp_json_to_v3_rusty_engine() {
     assert_eq!(cfg.config_version, AppConfig::CURRENT_VERSION);
     assert_eq!(cfg.language.as_deref(), Some("pl"));
     assert_eq!(cfg.screens[0].slots.len(), 2); // padded to TwoLines required count
-    assert!(cfg.pill_widget.enabled);
+    assert!(!cfg.pill_widget.enabled);
     assert!(cfg.peripherals.enable_bluetooth);
+}
+
+#[test]
+fn pill_is_off_by_default_but_saved_choice_is_kept() {
+    let fresh = AppConfig::default();
+    assert!(!fresh.pill_widget.enabled);
+    assert_eq!(fresh.pill_widget.theme, PillTheme::AutoWindows);
+
+    let saved: AppConfig = serde_json::from_str(
+        r#"{ "configVersion": 3, "pillWidget": { "enabled": true, "theme": "DarkSteel" } }"#,
+    )
+    .expect("v3 json parses");
+    assert!(saved.pill_widget.enabled);
+    assert_eq!(saved.pill_widget.theme, PillTheme::DarkSteel);
 }
 
 #[test]
@@ -252,6 +281,10 @@ fn oled_renderer_draws_all_six_layouts_and_alert_screen() {
         OledRenderer::format_alert_detail(&hot_alert, TemperatureUnit::Celsius),
         "CPU 92°C (>85°C)"
     );
+    assert_eq!(
+        OledRenderer::format_alert_detail(&hot_alert, TemperatureUnit::Fahrenheit),
+        "CPU 198°F (>185°F)"
+    );
 }
 
 struct MockProvider(Mutex<HardwareSnapshot>);
@@ -326,6 +359,137 @@ fn scheduler_rotates_screens_and_respects_pause() {
     assert_eq!(f3.active_screen_index, 1);
     assert!(f3.is_paused);
     assert_eq!(frames.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn pinned_screen_stays_until_released_and_rotation_goes_on_from_it() {
+    let cfg = ConfigPresets::create_default();
+    let pinned = cfg.screens[1].id.clone();
+    let scheduler = ScreenSchedulerService::new(
+        MockProvider(Mutex::new(HardwareSnapshot::default())),
+        MockGameSense {
+            bitmap_frames: Arc::default(),
+        },
+        cfg,
+    );
+    let t0 = Utc::now();
+    scheduler.pin_screen(Some(pinned.clone()));
+    for secs in [0, 30, 60] {
+        let frame = scheduler.step_once(t0 + Duration::seconds(secs));
+        assert_eq!(frame.active_screen.unwrap().id, pinned);
+    }
+    scheduler.pin_screen(None);
+    let frame = scheduler.step_once(Utc::now());
+    assert_eq!(frame.active_screen.unwrap().id, pinned);
+}
+
+#[test]
+fn screens_of_wireless_devices_are_skipped_while_those_are_off() {
+    let mut cfg = ConfigPresets::create_default();
+    let count = cfg.screens.len();
+    let wireless = ConfigPresets::create_peripherals_screen();
+    assert!(wireless.is_peripherals_only());
+    assert!(!cfg.screens[0].is_peripherals_only());
+    cfg.peripherals.enabled = false;
+    let scheduler = ScreenSchedulerService::new(
+        MockProvider(Mutex::new(HardwareSnapshot::default())),
+        MockGameSense {
+            bitmap_frames: Arc::default(),
+        },
+        cfg,
+    );
+    let t0 = Utc::now();
+    for i in 0..count as i64 * 2 {
+        let frame = scheduler.step_once(t0 + Duration::seconds(i * 30));
+        assert_eq!(frame.enabled_screen_count, count - 1);
+        assert!(!frame.active_screen.unwrap().is_peripherals_only());
+    }
+}
+
+#[test]
+fn wireless_metrics_give_their_place_to_the_others_while_those_are_off() {
+    let mut screen = ConfigPresets::create_default().screens[0].clone();
+    screen.layout = LayoutTemplate::TwoLines;
+    screen.slots.truncate(2);
+    let (ram, dpi) = (MetricType::RamPercent, MetricType::MouseDpi);
+    let none = MetricType::None;
+    let mut shown = |first: [MetricType; 2], second: [MetricType; 2]| {
+        for (slot, [primary, secondary]) in screen.slots.iter_mut().zip([first, second]) {
+            slot.primary_metric = primary;
+            slot.secondary_metric = secondary;
+        }
+        let slots = screen.clone().without_peripherals().slots;
+        slots
+            .iter()
+            .filter(|s| s.is_active())
+            .map(|s| [s.primary_metric, s.secondary_metric])
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown([ram, none], [dpi, dpi]), [[ram, none]]);
+    assert_eq!(shown([ram, dpi], [dpi, ram]), [[ram, none], [ram, none]]);
+    // Nothing would be left, so the screen is skipped as a whole.
+    assert_eq!(shown([dpi, none], [dpi, dpi]), [[dpi, none], [dpi, dpi]]);
+
+    // The bars do not draw the second metric, so it does not keep the screen.
+    screen.layout = LayoutTemplate::ProgressBars;
+    for slot in &mut screen.slots {
+        slot.primary_metric = MetricType::MouseBattery;
+        slot.secondary_metric = ram;
+    }
+    assert!(screen.is_peripherals_only());
+}
+
+#[test]
+fn former_name_of_the_wireless_screen_still_follows_the_language() {
+    let mut cfg = ConfigPresets::create_default();
+    let screen = cfg
+        .screens
+        .iter_mut()
+        .find(|s| s.is_peripherals_only())
+        .unwrap();
+    screen.name = "Батарея периферії".to_string();
+    ConfigService::normalize(&mut cfg);
+    let screen = cfg.screens.iter().find(|s| s.is_peripherals_only());
+    let screen = screen.unwrap();
+    assert!(screen.name_key.is_some());
+    assert_eq!(screen.name, Localizer::get("ScreenName_Peripherals"));
+}
+
+#[test]
+fn history_gets_one_sample_per_tick_and_restarts_on_unit_change() {
+    let snap = HardwareSnapshot {
+        cpu_load_percent: Some(30.0),
+        cpu_temp_c: Some(50.0),
+        ..Default::default()
+    };
+    // The default screens show the CPU load in more than one slot.
+    let mut cfg = ConfigPresets::create_default();
+    let cpu_slots = cfg
+        .screens
+        .iter()
+        .flat_map(|s| &s.slots)
+        .filter(|s| s.primary_metric == MetricType::CpuLoad)
+        .count();
+    assert!(cpu_slots > 1);
+    let scheduler = ScreenSchedulerService::new(
+        MockProvider(Mutex::new(snap)),
+        MockGameSense {
+            bitmap_frames: Arc::default(),
+        },
+        cfg.clone(),
+    );
+    let t0 = Utc::now();
+    for i in 0..3 {
+        scheduler.step_once(t0 + Duration::seconds(i));
+    }
+    let load = scheduler.history_samples(MetricType::CpuLoad, None);
+    assert_eq!(load, vec![30.0, 30.0, 30.0]);
+
+    cfg.temperature_unit = TemperatureUnit::Fahrenheit;
+    scheduler.update_config(cfg);
+    scheduler.step_once(t0 + Duration::seconds(3));
+    let temp = scheduler.history_samples(MetricType::CpuTemp, None);
+    assert_eq!(temp, vec![122.0]);
 }
 
 #[test]
@@ -436,7 +600,7 @@ fn editor_gui_has_no_hardcoded_visible_labels() {
     let src = include_str!("../../rusty-engine-app/src/gui.rs");
     let allowed = [
         "GPU",
-        "Language / Język / Мова",
+        "Language / Jazyk / Sprache / Język / Мова",
         "X",
         "RustyEngine",
         "⏭",

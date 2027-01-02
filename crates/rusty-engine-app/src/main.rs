@@ -4,6 +4,8 @@ mod gui;
 mod ipc;
 mod pill_renderer;
 mod pill_window;
+mod theme;
+mod undo;
 mod updater;
 mod windows_sys;
 
@@ -17,11 +19,12 @@ use chrono::{Duration as ChronoDuration, Utc};
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use rusty_engine_core::config::ConfigService;
 use rusty_engine_core::gamesense::{GameSenseClient, GameSenseClientApi, GameSenseConnectionState};
+use rusty_engine_core::hardware::MetricFormatter;
 use rusty_engine_core::localization::Localizer;
 use rusty_engine_core::peripherals::PeripheralState;
 use rusty_engine_core::scheduler::{RenderedFrame, ScreenSchedulerService};
 use rusty_engine_core::updater::{
-    InstallMode, UpdateStatus, embedded_release_pubkey_hex, should_auto_check,
+    InstallMode, UPDATES_ENABLED, UpdateStatus, embedded_release_pubkey_hex, should_auto_check,
 };
 use rusty_engine_peripherals::PeripheralManager;
 use rusty_engine_telemetry::TelemetryService;
@@ -184,15 +187,16 @@ fn main() {
         std::thread::Builder::new()
             .name("rusty-peripherals".to_string())
             .spawn(move || {
-                let mut first = true;
+                let mut was_enabled = false;
                 while run.load(Ordering::Relaxed) {
                     let p_cfg = cfg
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .peripherals
                         .clone();
-                    let list = mgr.poll_once(&p_cfg, first);
-                    first = false;
+                    // Look for everything at once after the start and after switching it on.
+                    let list = mgr.poll_once(&p_cfg, !was_enabled);
+                    was_enabled = p_cfg.enabled;
                     if let Ok(mut g) = store.lock() {
                         *g = list;
                         dirty.fetch_add(1, Ordering::Relaxed);
@@ -246,18 +250,21 @@ fn main() {
     //    and is cleanly flushed & joined on exit.
     let config_rev = Arc::new(AtomicU64::new(1));
     let (save_tx_raw, save_rx) = std::sync::mpsc::channel::<()>();
+    let config_save_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let save_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>> =
         Arc::new(Mutex::new(Some(save_tx_raw)));
     let saver_handle = {
         let cfg = Arc::clone(&config);
         let cfg_svc = Arc::clone(&config_service);
+        let save_error = Arc::clone(&config_save_error);
         std::thread::Builder::new()
             .name("rusty-config-saver".to_string())
             .spawn(move || {
                 while save_rx.recv().is_ok() {
                     while save_rx.recv_timeout(Duration::from_millis(250)).is_ok() {}
                     let latest = cfg.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let _ = cfg_svc.save(&latest);
+                    let error = cfg_svc.save(&latest).err().map(|e| e.to_string());
+                    *save_error.lock().unwrap_or_else(|e| e.into_inner()) = error;
                 }
             })
             .expect("spawn config saver worker")
@@ -361,6 +368,9 @@ fn main() {
         let backoff = Arc::clone(&auto_check_backoff_until);
         let queue_save = Arc::clone(&request_config_save);
         Arc::new(move |manual: bool| {
+            if !UPDATES_ENABLED {
+                return;
+            }
             if busy
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
@@ -696,6 +706,7 @@ fn main() {
         let dirty = Arc::clone(&pill_dirty);
         let run = Arc::clone(&running);
         let focus_flag = Arc::clone(&editor_focus_requested);
+        let save_error = Arc::clone(&config_save_error);
         let upd_status = Arc::clone(&update_status);
         let upd_cancel = Arc::clone(&update_cancel);
         let trigger_check = Arc::clone(&spawn_update_check);
@@ -726,8 +737,13 @@ fn main() {
                     cpu_temp_c,
                     gpu_temp_c,
                     gpu_devices,
+                    network_interfaces,
+                    storage_drives,
                     all_sensors,
+                    missing_metrics,
+                    is_laptop,
                 ) = if let Some(fr) = frame_opt {
+                    let missing = MetricFormatter::missing_metrics(&fr.snapshot, &c);
                     (
                         fr.canvas.width,
                         fr.canvas.height,
@@ -741,7 +757,11 @@ fn main() {
                         fr.snapshot.cpu_temp_c,
                         fr.snapshot.gpu_temp_c,
                         fr.snapshot.gpu_devices,
+                        fr.snapshot.network_interfaces,
+                        fr.snapshot.storage_drives,
                         fr.snapshot.all_sensors,
+                        missing,
+                        fr.snapshot.is_laptop,
                     )
                 } else {
                     (
@@ -755,6 +775,10 @@ fn main() {
                         None,
                         Vec::new(),
                         Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        false,
                     )
                 };
                 let cur_update_status =
@@ -763,6 +787,7 @@ fn main() {
                 IpcResponse::State(Box::new(EditorSnapshot {
                     config: c,
                     config_rev: cur_rev,
+                    config_save_error: save_error.lock().unwrap_or_else(|e| e.into_inner()).clone(),
                     peripherals: p,
                     gamesense_state: gs_state,
                     gamesense_error: gs.last_error,
@@ -776,7 +801,11 @@ fn main() {
                     cpu_temp_c,
                     gpu_temp_c,
                     gpu_devices,
+                    network_interfaces,
+                    storage_drives,
                     all_sensors,
+                    missing_metrics,
+                    is_laptop,
                     is_admin: is_elevated,
                     pawnio_installed: TelemetryService::is_pawnio_installed(),
                     pawnio_bundled,
@@ -832,8 +861,8 @@ fn main() {
                 sched.previous_screen();
                 IpcResponse::Ok
             }
-            IpcCommand::SelectScreen(id) => {
-                sched.select_screen_by_id(&id);
+            IpcCommand::PinScreen(id) => {
+                sched.pin_screen(id);
                 IpcResponse::Ok
             }
             IpcCommand::TogglePause => {
@@ -907,9 +936,11 @@ fn main() {
     let item_pill_ct = MenuItem::new(Localizer::get("Tray_ClickThroughPill"), true, None);
     let item_exit = MenuItem::new(Localizer::get("Tray_Exit"), true, None);
 
+    let _ = menu.append(&item_open);
+    if UPDATES_ENABLED {
+        let _ = menu.append(&item_update);
+    }
     let _ = menu.append_items(&[
-        &item_open,
-        &item_update,
         &PredefinedMenuItem::separator(),
         &item_pause,
         &item_next,
@@ -924,6 +955,9 @@ fn main() {
 
     let _tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        // The left button opens the editor. With the menu on it too, its release waits in the queue
+        // until the menu closes and then opens the editor after any click elsewhere.
+        .with_menu_on_left_click(false)
         .with_tooltip("RustyEngine")
         .with_icon(create_fallback_tray_icon())
         .build()
@@ -933,6 +967,7 @@ fn main() {
     let mut last_tray_paused = false;
     let mut last_tray_lang = Localizer::current_language();
     let mut last_tray_update_ver: Option<String> = None;
+    let mut last_tray_peripherals = true;
     // Wait 30s after startup before evaluating the 24h background auto-update schedule.
     let mut next_auto_check = Instant::now() + Duration::from_secs(30);
 
@@ -949,7 +984,7 @@ fn main() {
 
         // Periodic background auto-update schedule check (every 60s evaluates 24h interval + error backoff)
         let now_inst = Instant::now();
-        if now_inst >= next_auto_check {
+        if UPDATES_ENABLED && now_inst >= next_auto_check {
             next_auto_check = now_inst + Duration::from_secs(60);
             let backoff_active = auto_check_backoff_until
                 .lock()
@@ -970,6 +1005,7 @@ fn main() {
             && matches!(child.try_wait(), Ok(Some(_)))
         {
             editor_child = None;
+            scheduler.pin_screen(None);
             windows_sys::trim_working_set();
         }
 
@@ -1015,6 +1051,15 @@ fn main() {
                 });
                 last_tray_update_ver = cur_update_ver;
             }
+        }
+
+        // The pill shows only wireless devices.
+        let peripherals_on = config.lock().map_or(true, |c| c.peripherals.enabled);
+        if peripherals_on != last_tray_peripherals {
+            for item in [&item_pill, &item_pill_lock, &item_pill_ct] {
+                item.set_enabled(peripherals_on);
+            }
+            last_tray_peripherals = peripherals_on;
         }
 
         while let Ok(ev) = TrayIconEvent::receiver().try_recv() {

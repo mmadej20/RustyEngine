@@ -7,7 +7,7 @@ A lightweight, **100% native Rust** Windows desktop application (formerly `Steel
 - **Ultra-Low Memory Footprint (~5–13 MB RAM idle in System Tray)**
   - Pure native Rust daemon with no .NET Runtime, no Electron, and no WebView2.
   - On-demand **`egui`** settings & layout editor launched as a short-lived child process (`--editor`): closing to tray exits the GUI process completely, returning 100% of OpenGL/GUI RAM to Windows immediately.
-- **Floating Pill Widget (`Win32 Layered Window` + `tiny-skia`)**
+- **Floating Pill Widget (`Win32 Layered Window` + `tiny-skia`)**, off by default: turn it on in the tray menu or on the editor's pill widget tab
   - Event-driven software-rendered rounded capsule (~0.5 MB RAM, ~0% CPU/GPU while idle).
   - Uses `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` so it never appears in `Alt+Tab` and never steals focus from fullscreen or borderless games.
   - Displays live **mouse battery + live DPI** (with brief accent highlight on DPI changes), **headset battery**, **wireless keyboards** (including split BLE/ZMK keyboards), and **game controllers** — dynamically scaling from 1 to N connected devices.
@@ -24,13 +24,17 @@ A lightweight, **100% native Rust** Windows desktop application (formerly `Steel
   - See [docs/SUPPORTED_DEVICES.md](docs/SUPPORTED_DEVICES.md) for the full compatibility catalog.
 - **PC Hardware Telemetry (`rusty-engine-telemetry`)**
   - **NVIDIA GPUs (including RTX 50-series / Blackwell such as RTX 5060 Ti 16GB)** via dynamic `nvml.dll` loading (no admin privileges required, automatic Blackwell `255°C` HotSpot lock filter, automatic discrete GPU priority over integrated Radeon/Intel GPUs).
-  - **AMD Ryzen CPUs (including Ryzen 5 9600X Zen 5 / Family `1Ah`)** via the official signed **PawnIO** driver + bundled official `AMDFamily17.bin` module (zero WinRing0, zero Windows Defender false positives), plus bounds-checked **HWiNFO64 Shared Memory** support for Intel CPUs, motherboards, and SuperIO fans.
+  - **Intel GPUs (Arc, Iris, UHD)** via the driver's own `ControlLib.dll` (no admin privileges required): load, temperature, video memory, power, and fan speed.
+  - **AMD Ryzen CPUs (including Ryzen 5 9600X Zen 5 / Family `1Ah`)** via the official signed **PawnIO** driver + bundled official `AMDFamily17.bin` module (zero WinRing0, zero Windows Defender false positives).
+  - **Intel Core CPUs** via the same driver + bundled official `IntelMSR.bin` module: package temperature and power.
+  - Bounds-checked **HWiNFO64 Shared Memory** support for motherboards, SuperIO fans, the GPU hot spot, and as a fallback for the CPU.
   - Native Windows user-mode NVMe/SATA drive temperatures, CPU utilization, RAM usage, network throughput (with virtual interface filtering), and laptop battery telemetry.
 - **SteelSeries OLED Engine (`RUSTY_ENGINE`)**
   - 6 crisp 1-bit bitmap layouts (`Two Lines`, `Three Lines`, `2×2 Grid`, `Progress Bars`, `Sparkline`, `Hero / Clock`), 1:1 live preview, OLED Pixel Shift anti-burn-in, temperature alerts, and dedicated peripheral battery / mouse DPI metrics & 7×7 pixel icons.
+  - Named presets of all display settings (create, choose, update, rename, delete), plus JSON export / import.
 - **Native Autostart (Standard or Elevated Administrator)**
   - Supports both standard per-user autostart (`HKCU\...\Run`) and **native Elevated Autostart via Windows Task Scheduler** (`ONLOGON`, `HighestAvailable`, `InteractiveToken`, no 72-hour timeout, works on battery).
-- **Multi-Language Interface**: English (default), Polish (`Polski`), and Ukrainian (`Українська`), switchable live without restarting.
+- **Multi-Language Interface**: English (default), Czech (`Čeština`), German (`Deutsch`), Polish (`Polski`), and Ukrainian (`Українська`), switchable live without restarting.
 - **Seamless Migration from v1.x**: Automatically migrates `%AppData%\SteelSeriesEngine.ResourceMonitor\config.json` to `%AppData%\RustyEngine\config.json` (schema v3) and cleans up legacy startup registry entries.
 
 ## Autostart & Administrator Elevation
@@ -62,7 +66,7 @@ RustyEngine.exe --remove-elevated-task
 
 Download the latest release from the [Releases](https://github.com/mmadej20/RustyEngine/releases) page:
 
-- **`RustyEngine-<version>-win-x64-setup.exe`** — Native Windows installer (Inno Setup 6, English / Polish / Ukrainian UI, per-user or per-machine install, Standard or Administrator Task Scheduler autostart, and optional official `PawnIO_setup.exe` installation).
+- **`RustyEngine-<version>-win-x64-setup.exe`** — Native Windows installer (Inno Setup 6, English / Czech / German / Polish / Ukrainian UI, per-user or per-machine install, Standard or Administrator Task Scheduler autostart, and optional official `PawnIO_setup.exe` installation).
 - **`RustyEngine-<version>-win-x64-portable.zip`** — Standalone portable archive (no installation required).
 - **`SHA256SUMS.txt`** — SHA-256 checksums for release verification.
 
@@ -80,7 +84,7 @@ rusty-engine-probe.exe --watch
 # Print an anonymized HID & peripheral diagnostic report (attach to GitHub device requests)
 rusty-engine-probe.exe --dump
 
-# Check live PC telemetry (Ryzen/Intel PawnIO, NVIDIA NVML, RAM, NVMe)
+# Check live PC telemetry (Ryzen / Intel Core PawnIO, NVIDIA NVML, Intel Arc, RAM, NVMe)
 rusty-engine-probe.exe --sensors
 
 # Machine-readable JSON output (combine with --list or --sensors)
@@ -120,6 +124,11 @@ powershell -ExecutionPolicy Bypass -File scripts/package.ps1
 ## Legacy .NET 10 / WPF Version
 
 The final C#/.NET 10 version (`SteelSeriesEngine.ResourceMonitor`) is archived on the `legacy-dotnet` branch and tagged as `v1.1.0-dotnet`.
+
+## Contributors
+
+- [mmadej20](https://github.com/mmadej20) — author and maintainer
+- [TonoSmono](https://github.com/TonoSmono) — language switching (Ukrainian, English, Polish), PawnIO setup help and bug fixes in .NET 1.1.0; Intel CPU and GPU sensors, presets, undo, German and Czech, editor and OLED fixes in 2.2.0
 
 ## License
 

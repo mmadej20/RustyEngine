@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, Utc};
@@ -86,6 +87,12 @@ impl<P: SnapshotProvider, G: GameSenseClientApi> ScreenSchedulerService<P, G> {
 
     pub fn update_config(&self, config: AppConfig) {
         if let Ok(mut s) = self.state.lock() {
+            // Samples are stored in display units, so old ones would bend the graph.
+            if s.config.temperature_unit != config.temperature_unit
+                || s.config.network_speed_unit != config.network_speed_unit
+            {
+                self.history.clear();
+            }
             s.config = config;
         }
     }
@@ -114,6 +121,14 @@ impl<P: SnapshotProvider, G: GameSenseClientApi> ScreenSchedulerService<P, G> {
 
     pub fn pin_screen(&self, screen_id: Option<String>) {
         if let Ok(mut s) = self.state.lock() {
+            // After unpinning, the rotation goes on from the pinned screen.
+            if let Some(idx) = screen_id.as_deref().and_then(|id| {
+                let mut enabled =
+                    (s.config.screens.iter()).filter(|sc| s.config.is_in_rotation(sc));
+                enabled.position(|sc| sc.id == id)
+            }) {
+                s.current_screen_index = idx;
+            }
             s.pinned_screen_id = screen_id;
             s.screen_started_utc = Utc::now();
         }
@@ -122,7 +137,9 @@ impl<P: SnapshotProvider, G: GameSenseClientApi> ScreenSchedulerService<P, G> {
     pub fn next_screen(&self) {
         if let Ok(mut s) = self.state.lock() {
             s.pinned_screen_id = None;
-            let count = s.config.screens.iter().filter(|sc| sc.enabled).count();
+            let count = (s.config.screens.iter())
+                .filter(|sc| s.config.is_in_rotation(sc))
+                .count();
             if count > 0 {
                 s.current_screen_index = (s.current_screen_index + 1) % count;
                 s.screen_started_utc = Utc::now();
@@ -133,25 +150,13 @@ impl<P: SnapshotProvider, G: GameSenseClientApi> ScreenSchedulerService<P, G> {
     pub fn previous_screen(&self) {
         if let Ok(mut s) = self.state.lock() {
             s.pinned_screen_id = None;
-            let count = s.config.screens.iter().filter(|sc| sc.enabled).count();
+            let count = (s.config.screens.iter())
+                .filter(|sc| s.config.is_in_rotation(sc))
+                .count();
             if count > 0 {
                 s.current_screen_index = (s.current_screen_index + count - 1) % count;
                 s.screen_started_utc = Utc::now();
             }
-        }
-    }
-
-    pub fn select_screen_by_id(&self, screen_id: &str) {
-        if let Ok(mut s) = self.state.lock()
-            && let Some(idx) = s
-                .config
-                .screens
-                .iter()
-                .filter(|sc| sc.enabled)
-                .position(|sc| sc.id == screen_id)
-        {
-            s.current_screen_index = idx;
-            s.screen_started_utc = Utc::now();
         }
     }
 
@@ -204,7 +209,7 @@ impl<P: SnapshotProvider, G: GameSenseClientApi> ScreenSchedulerService<P, G> {
             let enabled: Vec<ScreenConfig> = cfg
                 .screens
                 .iter()
-                .filter(|sc| sc.enabled)
+                .filter(|sc| cfg.is_in_rotation(sc))
                 .cloned()
                 .collect();
             let enabled_count = enabled.len();
@@ -243,6 +248,11 @@ impl<P: SnapshotProvider, G: GameSenseClientApi> ScreenSchedulerService<P, G> {
                 )
             };
 
+            let active_screen = if cfg.peripherals.enabled {
+                active_screen
+            } else {
+                active_screen.map(ScreenConfig::without_peripherals)
+            };
             let shift = Self::compute_pixel_shift(&mut s, &cfg, utc_now);
             s.alert_flash_phase = !s.alert_flash_phase;
             let flash_phase = s.alert_flash_phase;
@@ -264,7 +274,7 @@ impl<P: SnapshotProvider, G: GameSenseClientApi> ScreenSchedulerService<P, G> {
             let thr = cfg.temperature_alert.cpu_temp_threshold_c;
             AlertStatus {
                 is_active: true,
-                title: "TEST ALERT!".to_string(),
+                title: AlertKind::Test.title(),
                 detail: format!("CPU {:.0}C (>{thr:.0}C)", thr + 5.0),
                 current_temp_c: thr + 5.0,
                 threshold_c: thr,
@@ -336,7 +346,9 @@ impl<P: SnapshotProvider, G: GameSenseClientApi> ScreenSchedulerService<P, G> {
         }
     }
 
+    /// Adds one sample per metric and tick, no matter how many slots show the metric.
     fn record_history_samples(&self, snapshot: &HardwareSnapshot, config: &AppConfig) {
+        let mut recorded = HashSet::new();
         for metric in [
             MetricType::CpuLoad,
             MetricType::CpuTemp,
@@ -348,7 +360,7 @@ impl<P: SnapshotProvider, G: GameSenseClientApi> ScreenSchedulerService<P, G> {
             MetricType::HeadsetBattery,
             MetricType::MouseBattery,
         ] {
-            self.record_metric(snapshot, metric, None, config);
+            self.record_metric(snapshot, metric, None, config, &mut recorded);
         }
 
         for screen in &config.screens {
@@ -359,6 +371,7 @@ impl<P: SnapshotProvider, G: GameSenseClientApi> ScreenSchedulerService<P, G> {
                         slot.primary_metric,
                         slot.custom_sensor_id.as_deref(),
                         config,
+                        &mut recorded,
                     );
                 }
                 if slot.secondary_metric != MetricType::None {
@@ -367,6 +380,7 @@ impl<P: SnapshotProvider, G: GameSenseClientApi> ScreenSchedulerService<P, G> {
                         slot.secondary_metric,
                         slot.custom_sensor_id.as_deref(),
                         config,
+                        &mut recorded,
                     );
                 }
             }
@@ -379,12 +393,23 @@ impl<P: SnapshotProvider, G: GameSenseClientApi> ScreenSchedulerService<P, G> {
         metric: MetricType,
         custom_id: Option<&str>,
         config: &AppConfig,
+        recorded: &mut HashSet<String>,
     ) {
+        let key = MetricFormatter::history_key(metric, custom_id);
+        if recorded.contains(&key) {
+            return;
+        }
         let resolved = MetricFormatter::resolve(snapshot, metric, config, custom_id, 0, false);
         if let Some(val) = resolved.numeric_value {
-            let key = MetricFormatter::history_key(metric, custom_id);
             self.history.add_sample(&key, val);
         }
+        recorded.insert(key);
+    }
+
+    /// Recorded graph values of a metric, oldest first.
+    pub fn history_samples(&self, metric: MetricType, custom_id: Option<&str>) -> Vec<f64> {
+        self.history
+            .get_samples(&MetricFormatter::history_key(metric, custom_id))
     }
 
     fn effective_duration_seconds(config: &AppConfig, screen: &ScreenConfig) -> u32 {
